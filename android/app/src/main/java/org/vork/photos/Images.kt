@@ -118,7 +118,7 @@ data class Face(val x1: Float, val y1: Float, val x2: Float, val y2: Float) {
  * A person (a contact, ADR-0024): the photo their profile picture is cut
  * from, and their face on it.
  */
-data class Person(val ns: String, val id: String, val name: String, val photo: String?, val face: Face?) {
+data class Person(val ns: String, val id: String, val name: String, val photo: String?, val face: Face?, val picture: String? = null) {
     /** Not named yet (a group of faces found alike). */
     val unnamed: Boolean get() = name.isBlank() || name == "No name"
 
@@ -130,7 +130,10 @@ data class Person(val ns: String, val id: String, val name: String, val photo: S
         fun list(answer: String): List<Person> = runCatching {
             val a = JSONArray(answer)
             (0 until a.length()).map { a.getJSONObject(it) }.map {
-                Person(it.getString("ns"), it.getString("id"), it.optString("name"), it.optString("photo").ifEmpty { null }.takeUnless { _ -> it.isNull("photo") }, Face.of(it.optJSONArray("face")))
+                Person(
+                    it.getString("ns"), it.getString("id"), it.optString("name"), it.optString("photo").ifEmpty { null }.takeUnless { _ -> it.isNull("photo") },
+                    Face.of(it.optJSONArray("face")), it.optString("picture").ifEmpty { null }.takeUnless { _ -> it.isNull("picture") },
+                )
             }
         }.getOrDefault(emptyList())
     }
@@ -213,6 +216,13 @@ object Images {
     suspend fun face(person: Person, photos: List<Photo>, side: Int): Bitmap? {
         val key = "face:${person.ns}/${person.id}@$side"
         cache.get(key)?.let { return it }
+        // Their own picture first (set on a phone): its middle.
+        person.picture?.let { cap -> load(person.ns, cap, side * 2, 8L shl 20) }?.let { own ->
+            val s = minOf(own.width, own.height)
+            val cut = withContext(Dispatchers.Default) { Bitmap.createScaledBitmap(Bitmap.createBitmap(own, (own.width - s) / 2, (own.height - s) / 2, s, s), side, side, true) }
+            cache.put(key, cut)
+            return cut
+        }
         val profile = person.photo?.let { id -> photos.firstOrNull { it.ns == person.ns && it.id == id } }
         val (photo, face) = when {
             profile != null -> profile to (person.face ?: profile.people.firstOrNull { it.id == person.id }?.face)

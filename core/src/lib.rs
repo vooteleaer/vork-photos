@@ -248,6 +248,9 @@ pub struct Person {
     pub photo: Option<String>,
     /// Their face on `photo` (`photo.face`): what a profile picture is cut from.
     pub face: Option<Face>,
+    /// Their own picture (the record's content: set on a phone, or brought
+    /// with them), shown before one cut from a photo.
+    pub picture: Option<String>,
 }
 
 /// A face on a picture: its box, `[x1, y1, x2, y2]` as fractions (0–1) of
@@ -591,7 +594,8 @@ impl Library {
                     let full = [get("given"), get("family")].into_iter().flatten().collect::<Vec<_>>().join(" ");
                     let name = [get("name"), Some(full)].into_iter().flatten().find(|s| !s.trim().is_empty()).unwrap_or_else(|| "No name".into());
                     let face = r.attrs.iter().find(|(k, _)| k == "photo.face").and_then(|(_, v)| Face::of(v));
-                    out.push(Person { ns: ns.clone(), id: r.id.clone(), name, photo: get("photo"), face });
+                    let picture = r.blocks.first().filter(|cap| !cap.ends_with(":0")).cloned();
+                    out.push(Person { ns: ns.clone(), id: r.id.clone(), name, photo: get("photo"), face, picture });
                 }
             }
         }
@@ -879,7 +883,7 @@ impl Library {
     /// not there yet (ADR-0024).
     pub fn new_person(&self, name: &str) -> Result<Person, String> {
         let id = self.create(ME, vec![("type".into(), AttrValue::Str(types::PERSON.into())), ("name".into(), AttrValue::Str(name.into()))])?;
-        Ok(Person { ns: ME.into(), id, name: name.into(), photo: None, face: None })
+        Ok(Person { ns: ME.into(), id, name: name.into(), photo: None, face: None, picture: None })
     }
 
     /// Each library's change count: a front end reloads when these differ.

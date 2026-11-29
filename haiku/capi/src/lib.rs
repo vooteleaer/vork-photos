@@ -177,7 +177,7 @@ pub unsafe extern "C" fn rp_tag(id: *const c_char, person: *const c_char, on: c_
     let (id, person) = unsafe { (arg(id), arg(person)) };
     let (photo, who) = {
         let l = loaded();
-        let who = l.people.get(&person).cloned().unwrap_or(Person { ns: String::new(), id: person.clone(), name: String::new(), photo: None, face: None });
+        let who = l.people.get(&person).cloned().unwrap_or(Person { ns: String::new(), id: person.clone(), name: String::new(), photo: None, face: None, picture: None });
         (l.photos.get(&id).cloned(), who)
     };
     done(photo.ok_or_else(|| "no such photo".to_string()).and_then(|p| library().tag_person(&p, &who, on != 0)))

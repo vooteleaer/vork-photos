@@ -87,7 +87,7 @@ fn people_json(p: &Photo) -> Value {
 }
 
 fn person_json(p: &Person) -> Value {
-    json!({ "ns": p.ns, "id": p.id, "name": p.name, "photo": p.photo, "face": p.face.map(|f| f.0) })
+    json!({ "ns": p.ns, "id": p.id, "name": p.name, "photo": p.photo, "face": p.face.map(|f| f.0), "picture": p.picture })
 }
 
 fn str_of(v: &Value, k: &str) -> String {
@@ -222,7 +222,7 @@ fn person_from(v: &Value) -> Person {
         let n: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
         <[f64; 4]>::try_from(n).ok().map(vork_photos_core::Face)
     });
-    Person { ns: str_of(v, "ns"), id: str_of(v, "id"), name: str_of(v, "name"), photo: v["photo"].as_str().map(String::from), face }
+    Person { ns: str_of(v, "ns"), id: str_of(v, "id"), name: str_of(v, "name"), photo: v["photo"].as_str().map(String::from), face, picture: None }
 }
 
 /// Names `person` (`{ns, id, …}`) `name`, on their record and photos in `libraries`: "" when fine, else the error.

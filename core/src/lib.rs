@@ -771,6 +771,110 @@ impl Library {
         }
     }
 
+    /// The photos in `libraries` tagged with person `id`.
+    fn tagged(&self, libraries: &[String], id: &str) -> Result<Vec<Photo>, String> {
+        let mut c = self.client()?;
+        Ok(libraries.iter().flat_map(|ns| self.query(&mut c, ns, format!("has:person:{id}")).into_iter().map(|r| Photo::from_record(ns, &r)).collect::<Vec<_>>()).collect())
+    }
+
+    /// Changes photos, 200 to a transaction in each library.
+    fn change_photos(&self, steps: Vec<(String, TxStep)>) -> Result<(), String> {
+        let mut by: BTreeMap<String, Vec<TxStep>> = BTreeMap::new();
+        for (ns, step) in steps {
+            by.entry(ns).or_default().push(step);
+        }
+        let mut c = self.client()?;
+        for (ns, list) in by {
+            for chunk in list.chunks(200) {
+                self.call(&mut c, Request::Transaction { ns: ns.clone(), steps: chunk.to_vec() })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives person `p` a name: their record (a contact's given and family
+    /// names, else its `name`), and the name their photos in `libraries`
+    /// give them.
+    pub fn rename_person(&self, libraries: &[String], p: &Person, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("a person needs a name".into());
+        }
+        if !self.writable(&p.ns) {
+            return Err(format!("{} may not be changed here", p.ns));
+        }
+        let mut c = self.client()?;
+        let record = match self.call(&mut c, Request::RecordGet { ns: p.ns.clone(), id: p.id.clone() })? {
+            Response::Records { records } => records.into_iter().next().ok_or_else(|| format!("no person {}", p.id))?,
+            other => return Err(format!("unexpected answer: {other:?}")),
+        };
+        let has = |k: &str| record.attrs.iter().any(|(key, _)| key == k);
+        if has("given") || has("family") {
+            // A contact (vork-contacts): the last word its family name.
+            let (given, family) = match name.rsplit_once(' ') {
+                Some((g, f)) => (g.trim(), Some(f)),
+                None => (name, None),
+            };
+            let mut attrs = vec![("given".to_string(), AttrValue::Str(given.into()))];
+            let mut unset = vec!["name".to_string()];
+            match family {
+                Some(f) => attrs.push(("family".into(), AttrValue::Str(f.into()))),
+                None => unset.push("family".into()),
+            }
+            self.set(&p.ns, &p.id, attrs, unset.into_iter().filter(|k| has(k)).collect())?;
+        } else {
+            self.set(&p.ns, &p.id, vec![("name".into(), AttrValue::Str(name.into()))], vec![])?;
+        }
+        let key = format!("person:{}", p.id);
+        let steps = self
+            .tagged(libraries, &p.id)?
+            .into_iter()
+            .filter(|ph| self.writable(&ph.ns))
+            .map(|ph| (ph.ns.clone(), TxStep::Set { id: ph.id, attrs: vec![(key.clone(), AttrValue::Str(name.into()))], unset: vec![], data: None, blocks: None }))
+            .collect();
+        self.change_photos(steps)
+    }
+
+    /// Person `from` is `into`: their photos in `libraries` are tagged with
+    /// `into` instead (their face there too), and `from`'s record goes.
+    /// How many photos changed.
+    pub fn merge_person(&self, libraries: &[String], from: &Person, into: &Person) -> Result<usize, String> {
+        if from.id == into.id {
+            return Ok(0);
+        }
+        let (from_key, from_face) = (format!("person:{}", from.id), format!("face:{}", from.id));
+        let (into_key, into_face) = (format!("person:{}", into.id), format!("face:{}", into.id));
+        let mut steps = Vec::new();
+        for ph in self.tagged(libraries, &from.id)? {
+            if !self.writable(&ph.ns) {
+                continue;
+            }
+            let mut attrs = Vec::new();
+            if !ph.attrs.contains_key(&into_key) {
+                attrs.push((into_key.clone(), AttrValue::Str(into.name.clone())));
+                if let Some(face) = ph.attrs.get(&from_face) {
+                    attrs.push((into_face.clone(), face.clone()));
+                }
+            }
+            let unset = [from_key.clone(), from_face.clone()].into_iter().filter(|k| ph.attrs.contains_key(k)).collect();
+            steps.push((ph.ns.clone(), TxStep::Set { id: ph.id, attrs, unset, data: None, blocks: None }));
+        }
+        let changed = steps.len();
+        self.change_photos(steps)?;
+        // Their profile picture, if `into` has none.
+        if into.photo.is_none() && self.writable(&into.ns) {
+            if let (Some(photo), Some(face)) = (&from.photo, from.face) {
+                let face = AttrValue::List(face.0.iter().map(|v| AttrValue::Float(*v)).collect());
+                let _ = self.set(&into.ns, &into.id, vec![("photo".into(), AttrValue::Str(photo.clone())), ("photo.face".into(), face)], vec![]);
+            }
+        }
+        if self.writable(&from.ns) {
+            let mut c = self.client()?;
+            self.call(&mut c, Request::RecordDelete { ns: from.ns.clone(), id: from.id.clone() })?;
+        }
+        Ok(changed)
+    }
+
     /// A new contact in the user's address book (`me`), for tagging someone
     /// not there yet (ADR-0024).
     pub fn new_person(&self, name: &str) -> Result<Person, String> {

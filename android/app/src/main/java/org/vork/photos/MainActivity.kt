@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.List
@@ -192,6 +193,7 @@ fun App() {
     var viewing by remember { mutableStateOf<Pair<List<Photo>, Int>?>(null) }
     var album by remember { mutableStateOf<Album?>(null) }
     var person by remember { mutableStateOf<Person?>(null) }
+    var naming by remember { mutableStateOf(false) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     var reloads by remember { mutableStateOf(0) }
     val letIn = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { reloads++ }
@@ -251,13 +253,20 @@ fun App() {
         }
     }
 
+    val who = person
+    if (naming && who != null) NamePerson(gallery, who, onDismiss = { naming = false }) { now ->
+        naming = false
+        person = now
+        scope.launch { gallery.load() }
+    }
+
     ModalNavigationDrawer(drawerState = drawer, drawerContent = {
         ModalDrawerSheet { Drawer(gallery, letIn = { letIn.launch(VorkStorage.letIn()) }) }
     }) {
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { Text(album?.name ?: person?.name ?: tab.name) },
+                    title = { Text(album?.name ?: person?.let { if (it.unnamed) "Unnamed" else it.name } ?: tab.name) },
                     navigationIcon = {
                         if (album != null) {
                             IconButton(onClick = { album = null }) { Icon(Icons.Filled.Close, "Close album") }
@@ -269,6 +278,7 @@ fun App() {
                     },
                     actions = {
                         current?.let { a -> TextButton(onClick = { moving = true }) { Text(a.library ?: "Libraries…") } }
+                        if (person != null) IconButton(onClick = { naming = true }) { Icon(Icons.Filled.Edit, "Name") }
                         IconButton(onClick = { reloads++ }) { Icon(Icons.Filled.Refresh, "Read again") }
                     },
                 )

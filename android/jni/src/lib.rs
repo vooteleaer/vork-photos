@@ -216,6 +216,31 @@ pub extern "system" fn Java_org_vork_photos_Core_people<'l>(mut env: JNIEnv<'l>,
     out(&mut env, r.to_string())
 }
 
+/// A person as Kotlin gives one: `{ns, id, name, photo, face}`.
+fn person_from(v: &Value) -> Person {
+    let face = v["face"].as_array().and_then(|a| {
+        let n: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
+        <[f64; 4]>::try_from(n).ok().map(vork_photos_core::Face)
+    });
+    Person { ns: str_of(v, "ns"), id: str_of(v, "id"), name: str_of(v, "name"), photo: v["photo"].as_str().map(String::from), face }
+}
+
+/// Names `person` (`{ns, id, …}`) `name`, on their record and photos in `libraries`: "" when fine, else the error.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_renamePerson<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>, person: JString<'l>, name: JString<'l>) -> jstring {
+    let (libraries, person, name) = (list(&mut env, &libraries), value(&mut env, &person), arg(&mut env, &name));
+    let r = with(|l| l.rename_person(&libraries, &person_from(&person), &name));
+    out(&mut env, r.err().unwrap_or_default())
+}
+
+/// Person `from` is `into` (each `{ns, id, …}`): their photos in `libraries` tagged with `into`, `from` gone. "" when fine, else the error.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_mergePerson<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>, from: JString<'l>, into: JString<'l>) -> jstring {
+    let (libraries, from, into) = (list(&mut env, &libraries), value(&mut env, &from), value(&mut env, &into));
+    let r = with(|l| l.merge_person(&libraries, &person_from(&from), &person_from(&into)));
+    out(&mut env, r.err().unwrap_or_default())
+}
+
 /// Puts photos (a JSON array of `{ns, id}`) in album `name`, or takes them out.
 #[no_mangle]
 pub extern "system" fn Java_org_vork_photos_Core_fileInAlbum<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, photos: JString<'l>, name: JString<'l>, on: jboolean) -> jstring {

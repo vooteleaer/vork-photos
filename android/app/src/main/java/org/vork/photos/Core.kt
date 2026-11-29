@@ -30,6 +30,10 @@ object Core {
     /** `photos`: a JSON array of `{ns, id}`. */
     external fun setFavorite(photos: String, on: Boolean): String
     external fun people(libraries: String): String
+    /** Names `person` (`{ns, id, …}`) `name`, on their record and their photos in `libraries`: "" when fine. */
+    external fun renamePerson(libraries: String, person: String, name: String): String
+    /** Person `from` is `into` (each `{ns, id, …}`): their photos in `libraries` are tagged with `into`, `from` goes. "" when fine. */
+    external fun mergePerson(libraries: String, from: String, into: String): String
     external fun fileInAlbum(photos: String, name: String, on: Boolean): String
     external fun setCover(libraries: String, name: String, photo: String): String
     external fun renameAlbum(libraries: String, from: String, to: String): String

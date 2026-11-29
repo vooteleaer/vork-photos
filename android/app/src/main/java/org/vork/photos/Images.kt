@@ -119,6 +119,13 @@ data class Face(val x1: Float, val y1: Float, val x2: Float, val y2: Float) {
  * from, and their face on it.
  */
 data class Person(val ns: String, val id: String, val name: String, val photo: String?, val face: Face?) {
+    /** Not named yet (a group of faces found alike). */
+    val unnamed: Boolean get() = name.isBlank() || name == "No name"
+
+    /** As the core takes it. */
+    fun json(): JSONObject = JSONObject().put("ns", ns).put("id", id).put("name", name).put("photo", photo ?: JSONObject.NULL)
+        .put("face", face?.let { JSONArray(listOf(it.x1, it.y1, it.x2, it.y2).map { v -> v.toDouble() }) } ?: JSONObject.NULL)
+
     companion object {
         fun list(answer: String): List<Person> = runCatching {
             val a = JSONArray(answer)

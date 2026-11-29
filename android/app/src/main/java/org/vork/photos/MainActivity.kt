@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Menu
@@ -108,6 +109,8 @@ class Gallery(val context: Context) {
     val hidden = mutableStateListOf<String>().apply { addAll(prefs().getStringSet("hidden", emptySet())!!) }
     var photos by mutableStateOf<List<Photo>>(emptyList())
     val albums: List<Album> by derivedStateOf { Album.of(photos) }
+    /** The people (contacts) in the libraries shown. */
+    var people by mutableStateOf<List<Person>>(emptyList())
     /** "Reading libraries…": which, how many of how many; null when done. */
     var reading by mutableStateOf<String?>(null)
     var progress by mutableStateOf(0f)
@@ -146,6 +149,7 @@ class Gallery(val context: Context) {
             }.onFailure { error = it.message ?: "" }
         }
         if (names.isEmpty()) photos = emptyList()
+        people = Person.list(core { Core.people(JSONArray(names).toString()) })
         counts = core { Core.changeCounts(JSONArray(names).toString()) }
         reading = null
     }
@@ -176,7 +180,7 @@ class Gallery(val context: Context) {
     }
 }
 
-enum class Tab { Photos, Albums, Backup }
+enum class Tab { Photos, Albums, People, Backup }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -187,6 +191,7 @@ fun App() {
     var tab by remember { mutableStateOf(Tab.Photos) }
     var viewing by remember { mutableStateOf<Pair<List<Photo>, Int>?>(null) }
     var album by remember { mutableStateOf<Album?>(null) }
+    var person by remember { mutableStateOf<Person?>(null) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     var reloads by remember { mutableStateOf(0) }
     val letIn = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { reloads++ }
@@ -229,7 +234,7 @@ fun App() {
 
     viewing?.let { (list, start) ->
         BackHandler { viewing = null }
-        Viewer(gallery, list, start, close = { viewing = null })
+        Viewer(gallery, list, start, close = { viewing = null }, openPerson = { p -> viewing = null; album = null; person = p; tab = Tab.People })
         return
     }
 
@@ -252,10 +257,12 @@ fun App() {
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { Text(album?.name ?: tab.name) },
+                    title = { Text(album?.name ?: person?.name ?: tab.name) },
                     navigationIcon = {
                         if (album != null) {
                             IconButton(onClick = { album = null }) { Icon(Icons.Filled.Close, "Close album") }
+                        } else if (person != null) {
+                            IconButton(onClick = { person = null }) { Icon(Icons.Filled.Close, "Close person") }
                         } else {
                             IconButton(onClick = { scope.launch { drawer.open() } }) { Icon(Icons.Filled.Menu, "Libraries") }
                         }
@@ -268,9 +275,10 @@ fun App() {
             },
             bottomBar = {
                 NavigationBar {
-                    NavigationBarItem(selected = tab == Tab.Photos, onClick = { tab = Tab.Photos; album = null }, icon = { Icon(Icons.Filled.Home, null) }, label = { Text("Photos") })
-                    NavigationBarItem(selected = tab == Tab.Albums, onClick = { tab = Tab.Albums }, icon = { Icon(Icons.Filled.List, null) }, label = { Text("Albums") })
-                    NavigationBarItem(selected = tab == Tab.Backup, onClick = { tab = Tab.Backup; album = null }, icon = { Icon(Icons.Filled.Refresh, null) }, label = { Text("Backup") })
+                    NavigationBarItem(selected = tab == Tab.Photos, onClick = { tab = Tab.Photos; album = null; person = null }, icon = { Icon(Icons.Filled.Home, null) }, label = { Text("Photos") })
+                    NavigationBarItem(selected = tab == Tab.Albums, onClick = { tab = Tab.Albums; person = null }, icon = { Icon(Icons.Filled.List, null) }, label = { Text("Albums") })
+                    NavigationBarItem(selected = tab == Tab.People, onClick = { tab = Tab.People; album = null }, icon = { Icon(Icons.Filled.Face, null) }, label = { Text("People") })
+                    NavigationBarItem(selected = tab == Tab.Backup, onClick = { tab = Tab.Backup; album = null; person = null }, icon = { Icon(Icons.Filled.Refresh, null) }, label = { Text("Backup") })
                 }
             },
         ) { pad ->
@@ -290,6 +298,12 @@ fun App() {
                         val list = gallery.photos.filter { it.inAlbum(a.name) }
                         Timeline(gallery, list, open = { i -> viewing = list to i })
                     }
+                    person != null -> {
+                        val who = person!!
+                        val list = gallery.photos.filter { it.has(who) }
+                        Timeline(gallery, list, open = { i -> viewing = list to i })
+                    }
+                    tab == Tab.People -> People(gallery, open = { person = it })
                     tab == Tab.Photos -> Timeline(gallery, gallery.photos, open = { i -> viewing = gallery.photos to i })
                     tab == Tab.Albums -> Albums(gallery, open = { album = it })
                     tab == Tab.Backup -> BackupScreen(gallery)

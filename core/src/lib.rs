@@ -117,6 +117,13 @@ impl Photo {
         self.refs("person:")
     }
 
+    /// Where the faces of people tagged in it are: (contact id, face), from
+    /// `face:<contact id> = x1,y1,x2,y2` (fractions of the picture as shown,
+    /// turned as its EXIF says).
+    pub fn faces(&self) -> Vec<(String, Face)> {
+        self.attrs.iter().filter_map(|(k, v)| Some((k.strip_prefix("face:")?.to_string(), Face::of(v)?))).collect()
+    }
+
     fn refs(&self, prefix: &str) -> Vec<(String, String)> {
         self.attrs
             .iter()
@@ -231,13 +238,52 @@ pub struct Album {
     pub count: usize,
 }
 
-/// A person: a contact (ADR-0024), with their profile photo's record ID.
+/// A person: a contact (ADR-0024), with their profile photo's record ID
+/// and, when it's a photo with others in it, their face there.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Person {
     pub ns: String,
     pub id: String,
     pub name: String,
     pub photo: Option<String>,
+    /// Their face on `photo` (`photo.face`): what a profile picture is cut from.
+    pub face: Option<Face>,
+}
+
+/// A face on a picture: its box, `[x1, y1, x2, y2]` as fractions (0–1) of
+/// the picture's width and height as shown (turned as its EXIF says).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Face(pub [f64; 4]);
+
+impl Face {
+    /// From a list of four numbers; none if it isn't one, or is no box.
+    pub fn of(v: &AttrValue) -> Option<Face> {
+        let AttrValue::List(l) = v else { return None };
+        let n: Vec<f64> = l
+            .iter()
+            .filter_map(|v| match v {
+                AttrValue::Float(f) => Some(*f),
+                AttrValue::Int(i) => Some(*i as f64),
+                _ => None,
+            })
+            .collect();
+        let [x1, y1, x2, y2] = n[..] else { return None };
+        let ok = |v: f64| (0.0..=1.0).contains(&v);
+        (ok(x1) && ok(y1) && ok(x2) && ok(y2) && x2 > x1 && y2 > y1).then_some(Face([x1, y1, x2, y2]))
+    }
+
+    /// The square around it a profile picture shows: the face with room
+    /// round it (`margin` times its size), in pixels of a `w` × `h` picture,
+    /// kept inside it: (left, top, side).
+    pub fn square(&self, w: f64, h: f64, margin: f64) -> (f64, f64, f64) {
+        let [x1, y1, x2, y2] = self.0;
+        let (cx, cy) = ((x1 + x2) / 2.0 * w, (y1 + y2) / 2.0 * h);
+        let side = ((x2 - x1) * w).max((y2 - y1) * h) * (1.0 + margin);
+        let side = side.min(w).min(h);
+        let left = (cx - side / 2.0).clamp(0.0, w - side);
+        let top = (cy - side / 2.0).clamp(0.0, h - side);
+        (left, top, side)
+    }
 }
 
 /// Opens a connection to `vorkd` some other way than its socket (on
@@ -544,7 +590,8 @@ impl Library {
                     let get = |k: &str| r.attrs.iter().find(|(key, _)| key == k).and_then(|(_, v)| if let AttrValue::Str(s) = v { Some(s.clone()) } else { None });
                     let full = [get("given"), get("family")].into_iter().flatten().collect::<Vec<_>>().join(" ");
                     let name = [get("name"), Some(full)].into_iter().flatten().find(|s| !s.trim().is_empty()).unwrap_or_else(|| "No name".into());
-                    out.push(Person { ns: ns.clone(), id: r.id.clone(), name, photo: get("photo") });
+                    let face = r.attrs.iter().find(|(k, _)| k == "photo.face").and_then(|(_, v)| Face::of(v));
+                    out.push(Person { ns: ns.clone(), id: r.id.clone(), name, photo: get("photo"), face });
                 }
             }
         }
@@ -728,7 +775,7 @@ impl Library {
     /// not there yet (ADR-0024).
     pub fn new_person(&self, name: &str) -> Result<Person, String> {
         let id = self.create(ME, vec![("type".into(), AttrValue::Str(types::PERSON.into())), ("name".into(), AttrValue::Str(name.into()))])?;
-        Ok(Person { ns: ME.into(), id, name: name.into(), photo: None })
+        Ok(Person { ns: ME.into(), id, name: name.into(), photo: None, face: None })
     }
 
     /// Each library's change count: a front end reloads when these differ.
@@ -818,6 +865,20 @@ mod tests {
         assert!(p.details().iter().any(|(k, v)| k == "Exposure" && v == "f/1.8"));
         let q = photo(&[("mtime", AttrValue::Int(1_759_842_332_000))], 1);
         assert_eq!(q.when(), "2025-10-07T13:05:32");
+    }
+
+    #[test]
+    fn faces() {
+        let s = |v: &str| AttrValue::Str(v.into());
+        let f = |v: &[f64]| AttrValue::List(v.iter().map(|x| AttrValue::Float(*x)).collect());
+        let p = photo(&[("person:aa", s("Kadri")), ("face:aa", f(&[0.4, 0.2, 0.5, 0.4])), ("face:bb", f(&[0.5, 0.2, 0.4, 0.4])), ("face:cc", s("x"))], 1);
+        assert_eq!(p.faces(), [("aa".to_string(), Face([0.4, 0.2, 0.5, 0.4]))], "a box that isn't one is left out");
+        // 100 × 200 pixels of a 1000 × 1000 picture: a square of 400 (twice the margin) around its middle.
+        let (l, t, side) = Face([0.4, 0.2, 0.5, 0.4]).square(1000.0, 1000.0, 1.0);
+        assert_eq!((l.round(), t.round(), side.round()), (250.0, 100.0, 400.0));
+        // At an edge: kept inside the picture.
+        let (l, t, _) = Face([0.0, 0.0, 0.1, 0.1]).square(1000.0, 500.0, 1.0);
+        assert_eq!((l, t), (0.0, 0.0));
     }
 
     #[test]

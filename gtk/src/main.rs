@@ -479,7 +479,7 @@ fn open_viewer(me: &Rc<App>, i: usize) {
         let row = adw::ActionRow::builder().title(glib::markup_escape_text(&name)).build();
         row.add_prefix(&adw::Avatar::new(28, Some(&name), true));
         let remove = gtk::Button::builder().icon_name("list-remove-symbolic").valign(gtk::Align::Center).css_classes(["flat"]).tooltip_text("Untag").build();
-        let person = Person { ns: String::new(), id: id.clone(), name: name.clone(), photo: None };
+        let person = Person { ns: String::new(), id: id.clone(), name: name.clone(), photo: None, face: None };
         let (me2, p2) = (me.clone(), p.clone());
         remove.connect_clicked(move |_| {
             let (me3, p3, person, id) = (me2.clone(), p2.clone(), person.clone(), p2.id.clone());

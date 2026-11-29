@@ -75,12 +75,19 @@ fn photo_json(p: &Photo) -> Value {
         "video": p.is_video(), "duration": p.duration(),
         "details": p.details(), "geo": geo,
         "albums": p.albums(), "cover_of": p.cover_of(),
-        "people": p.people().into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        "people": people_json(p),
     })
 }
 
+/// Who's in a photo: `[{id, name, face}]`, `face` their box on it
+/// (`[x1, y1, x2, y2]`, fractions of the picture as shown) or null.
+fn people_json(p: &Photo) -> Value {
+    let faces: HashMap<String, vork_photos_core::Face> = p.faces().into_iter().collect();
+    Value::Array(p.people().into_iter().map(|(id, name)| json!({ "face": faces.get(&id).map(|f| f.0), "id": id, "name": name })).collect())
+}
+
 fn person_json(p: &Person) -> Value {
-    json!({ "ns": p.ns, "id": p.id, "name": p.name, "photo": p.photo })
+    json!({ "ns": p.ns, "id": p.id, "name": p.name, "photo": p.photo, "face": p.face.map(|f| f.0) })
 }
 
 fn str_of(v: &Value, k: &str) -> String {

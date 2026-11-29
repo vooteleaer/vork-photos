@@ -32,8 +32,12 @@ data class Photo(
     val isVideo: Boolean = false,
     /** How long a video plays, in seconds. */
     val durationS: Long? = null,
+    /** Who's in it, with their faces on it where known. */
+    val people: List<Tagged> = emptyList(),
 ) {
     fun inAlbum(name: String) = albums.any { it.equals(name, ignoreCase = true) }
+
+    fun has(person: Person) = people.any { it.id == person.id }
 
     /** `YYYY-MM-DD`, or "" when nothing says. */
     val day: String get() = whenTaken.take(10)
@@ -47,6 +51,7 @@ data class Photo(
             val geo = j.optJSONArray("geo")
             val albums = j.optJSONArray("albums") ?: JSONArray()
             val coverOf = j.optJSONArray("cover_of") ?: JSONArray()
+            val people = j.optJSONArray("people") ?: JSONArray()
             return Photo(
                 ns = j.getString("ns"),
                 id = j.getString("id"),
@@ -63,6 +68,7 @@ data class Photo(
                 coverOf = (0 until coverOf.length()).map { coverOf.getString(it) },
                 isVideo = j.optBoolean("video"),
                 durationS = if (j.isNull("duration")) null else j.optLong("duration"),
+                people = (0 until people.length()).mapNotNull { people.optJSONObject(it) }.map { Tagged(it.getString("id"), it.optString("name"), Face.of(it.optJSONArray("face"))) },
             )
         }
 
@@ -74,6 +80,52 @@ data class Photo(
 
         /** The size a read-cap names (its last field). */
         fun size(cap: String): Long = cap.substringAfterLast(':').toLongOrNull() ?: Long.MAX_VALUE
+    }
+}
+
+/** A person tagged in a photo: their contact ID, the name the photo gives, their face on it. */
+data class Tagged(val id: String, val name: String, val face: Face?)
+
+/**
+ * A face's box on a picture: fractions (0–1) of its width and height as
+ * shown, turned as its EXIF says.
+ */
+data class Face(val x1: Float, val y1: Float, val x2: Float, val y2: Float) {
+    /**
+     * The square a profile picture shows of a `w` × `h` picture: the face
+     * with room round it, kept inside the picture (left, top, side), in pixels.
+     */
+    fun square(w: Int, h: Int, margin: Float = 0.8f): Triple<Int, Int, Int> {
+        val cx = (x1 + x2) / 2 * w
+        val cy = (y1 + y2) / 2 * h
+        val side = (maxOf((x2 - x1) * w, (y2 - y1) * h) * (1 + margin)).coerceAtMost(minOf(w, h).toFloat()).toInt().coerceAtLeast(1)
+        val left = (cx - side / 2f).toInt().coerceIn(0, w - side)
+        val top = (cy - side / 2f).toInt().coerceIn(0, h - side)
+        return Triple(left, top, side)
+    }
+
+    companion object {
+        fun of(a: JSONArray?): Face? {
+            if (a == null || a.length() != 4) return null
+            val v = (0 until 4).map { a.optDouble(it, Double.NaN).toFloat() }
+            if (v.any { it.isNaN() || it < 0f || it > 1f } || v[2] <= v[0] || v[3] <= v[1]) return null
+            return Face(v[0], v[1], v[2], v[3])
+        }
+    }
+}
+
+/**
+ * A person (a contact, ADR-0024): the photo their profile picture is cut
+ * from, and their face on it.
+ */
+data class Person(val ns: String, val id: String, val name: String, val photo: String?, val face: Face?) {
+    companion object {
+        fun list(answer: String): List<Person> = runCatching {
+            val a = JSONArray(answer)
+            (0 until a.length()).map { a.getJSONObject(it) }.map {
+                Person(it.getString("ns"), it.getString("id"), it.optString("name"), it.optString("photo").ifEmpty { null }.takeUnless { _ -> it.isNull("photo") }, Face.of(it.optJSONArray("face")))
+            }
+        }.getOrDefault(emptyList())
     }
 }
 
@@ -119,6 +171,8 @@ object Images {
 
     fun cached(cap: String, side: Int): Bitmap? = cache.get("$cap@$side")
 
+    fun cachedFace(person: Person, side: Int): Bitmap? = cache.get("face:${person.ns}/${person.id}@$side")
+
     /** Block `cap` of a record in `ns`, decoded to about `side` pixels on its longest side. */
     suspend fun load(ns: String, cap: String, side: Int, max: Long = MAX_ORIGINAL): Bitmap? {
         val key = "$cap@$side"
@@ -142,6 +196,32 @@ object Images {
         val caps = listOfNotNull(p.thumb.takeIf { side <= 400 }, p.preview.takeIf { side <= 1800 }, p.original, p.preview, p.thumb)
         for (cap in caps.distinct()) load(p.ns, cap, side)?.let { return it }
         return null
+    }
+
+    /**
+     * `person`'s profile picture, `side` pixels square: cut from their
+     * profile photo around their face, else from the first photo `photos`
+     * has them in (around their face on it, if it says where), else null.
+     */
+    suspend fun face(person: Person, photos: List<Photo>, side: Int): Bitmap? {
+        val key = "face:${person.ns}/${person.id}@$side"
+        cache.get(key)?.let { return it }
+        val profile = person.photo?.let { id -> photos.firstOrNull { it.ns == person.ns && it.id == id } }
+        val (photo, face) = when {
+            profile != null -> profile to (person.face ?: profile.people.firstOrNull { it.id == person.id }?.face)
+            else -> photos.firstOrNull { p -> p.people.any { it.id == person.id && it.face != null } }?.let { p -> p to p.people.first { it.id == person.id }.face }
+                ?: photos.firstOrNull { it.has(person) }?.let { it to null }
+                ?: return null
+        }
+        // A face is small on a photo of many: from the preview, not the thumbnail.
+        val picture = best(photo, if (face != null) 1800 else side) ?: return null
+        val cut = withContext(Dispatchers.Default) {
+            val (left, top, s) = face?.square(picture.width, picture.height)
+                ?: minOf(picture.width, picture.height).let { s -> Triple((picture.width - s) / 2, (picture.height - s) / 2, s) }
+            Bitmap.createScaledBitmap(Bitmap.createBitmap(picture, left, top, s, s), side, side, true)
+        }
+        cache.put(key, cut)
+        return cut
     }
 
     /** Decoded at most about `side` on its longest side, turned as its EXIF says. */

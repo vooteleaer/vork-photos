@@ -3,7 +3,18 @@ package org.vork.photos
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.filled.Face
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -64,13 +75,15 @@ import org.json.JSONArray
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun Viewer(gallery: Gallery, photos: List<Photo>, start: Int, close: () -> Unit) {
+fun Viewer(gallery: Gallery, photos: List<Photo>, start: Int, close: () -> Unit, openPerson: (Person) -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val pager = rememberPagerState(initialPage = start.coerceIn(0, (photos.size - 1).coerceAtLeast(0))) { photos.size }
     var chrome by remember { mutableStateOf(true) }
     var zoomed by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf(false) }
+    // People's faces outlined, with their names.
+    var faces by remember { mutableStateOf(false) }
     // Favourites changed here show at once.
     val current = { gallery.photos.firstOrNull { it.ns == photos[pager.currentPage].ns && it.id == photos[pager.currentPage].id } ?: photos[pager.currentPage] }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -79,7 +92,7 @@ fun Viewer(gallery: Gallery, photos: List<Photo>, start: Int, close: () -> Unit)
             if (shown.isVideo) {
                 VideoPlayer(shown, active = page == pager.currentPage, chrome = chrome, tap = { chrome = !chrome })
             } else {
-                Zoomable(shown, active = page == pager.currentPage, tap = { chrome = !chrome }, zoomedChanged = { if (page == pager.currentPage) zoomed = it })
+                Zoomable(shown, active = page == pager.currentPage, faces = faces && chrome, tap = { chrome = !chrome }, zoomedChanged = { if (page == pager.currentPage) zoomed = it })
             }
         }
         if (chrome && photos.isNotEmpty()) {
@@ -99,6 +112,9 @@ fun Viewer(gallery: Gallery, photos: List<Photo>, start: Int, close: () -> Unit)
                         if (err.isEmpty()) gallery.update(listOf(p.copy(favorite = !p.favorite)))
                     }
                 }) { Icon(Icons.Filled.Star, "Favourite", tint = if (p.favorite) Color.White else Color.White.copy(alpha = 0.4f)) }
+                if (p.people.any { it.face != null }) {
+                    IconButton(onClick = { faces = !faces }) { Icon(Icons.Filled.Face, "Faces", tint = if (faces) Color.White else Color.White.copy(alpha = 0.4f)) }
+                }
                 IconButton(onClick = { info = true }) { Icon(Icons.Filled.Info, "Info", tint = Color.White) }
             }
         }
@@ -112,6 +128,18 @@ fun Viewer(gallery: Gallery, photos: List<Photo>, start: Int, close: () -> Unit)
                     Row(Modifier.padding(top = 8.dp)) {
                         Text(label, Modifier.weight(0.3f), style = MaterialTheme.typography.bodySmall)
                         Text(value, Modifier.weight(0.7f))
+                    }
+                }
+                if (p.people.isNotEmpty()) {
+                    Text("People", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 12.dp))
+                    Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 4.dp)) {
+                        p.people.forEach { t ->
+                            val who = gallery.people.firstOrNull { it.id == t.id } ?: Person(p.ns, t.id, t.name, null, null)
+                            Column(Modifier.width(72.dp).clickable { info = false; openPerson(who) }.padding(4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                Avatar(gallery, who, Modifier.size(56.dp))
+                                Text(who.name, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
                     }
                 }
                 val albums = p.albums
@@ -132,12 +160,38 @@ fun Viewer(gallery: Gallery, photos: List<Photo>, start: Int, close: () -> Unit)
     }
 }
 
+/**
+ * The faces in `p` outlined, each with its name, over the picture as it's
+ * fitted to the screen (`aspect` its width over height), zooming with it.
+ */
+@Composable
+private fun FaceBoxes(p: Photo, aspect: Float, modifier: Modifier) {
+    val label = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.WHITE
+            setShadowLayer(4f, 0f, 0f, android.graphics.Color.BLACK)
+        }
+    }
+    Canvas(modifier) {
+        // Where the picture is: fitted, centred.
+        val (w, h) = if (size.width / size.height > aspect) size.height * aspect to size.height else size.width to size.width / aspect
+        val (left, top) = (size.width - w) / 2 to (size.height - h) / 2
+        label.textSize = 14.dp.toPx()
+        for (t in p.people) {
+            val f = t.face ?: continue
+            val at = Offset(left + f.x1 * w, top + f.y1 * h)
+            drawRect(Color.White, topLeft = at, size = Size((f.x2 - f.x1) * w, (f.y2 - f.y1) * h), style = Stroke(2.dp.toPx()))
+            drawContext.canvas.nativeCanvas.drawText(t.name, at.x, top + f.y2 * h + label.textSize * 1.2f, label)
+        }
+    }
+}
+
 /** vØrk storage's map app (shows a place it's handed as a geo: link). */
 const val MAP_APP = "org.vork.map"
 
 /** A picture that zooms: its preview first, the original once zoomed in. */
 @Composable
-private fun Zoomable(p: Photo, active: Boolean, tap: () -> Unit, zoomedChanged: (Boolean) -> Unit) {
+private fun Zoomable(p: Photo, active: Boolean, faces: Boolean, tap: () -> Unit, zoomedChanged: (Boolean) -> Unit) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var wantOriginal by remember { mutableStateOf(false) }
@@ -195,10 +249,9 @@ private fun Zoomable(p: Photo, active: Boolean, tap: () -> Unit, zoomedChanged: 
         if (shown == null) {
             CircularProgressIndicator()
         } else {
-            Image(
-                shown.asImageBitmap(), p.title, contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize().graphicsLayer { scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y },
-            )
+            val layer = Modifier.fillMaxSize().graphicsLayer { scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y }
+            Image(shown.asImageBitmap(), p.title, contentScale = ContentScale.Fit, modifier = layer)
+            if (faces) FaceBoxes(p, shown.width.toFloat() / shown.height, layer)
         }
     }
 }

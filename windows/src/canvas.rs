@@ -619,7 +619,7 @@ unsafe fn empty(s: &State, g: &Gfx, fonts: &Fonts, what: &str) -> bool {
     let (title, body) = if let Some(e) = s.error.as_ref().filter(|_| s.all.is_empty()) {
         ("vØrk storage isn't running".to_string(), format!("{e}\n\nStart it from the vØrk storage app; Photos tries again every 15 seconds."))
     } else if let Some(r) = &s.reading {
-        ("Reading librariesâ€¦".to_string(), r.clone())
+        ("Reading libraries…".to_string(), r.clone())
     } else if s.libraries.iter().all(|l| s.hidden.contains(&l.name)) && !s.libraries.is_empty() {
         ("No libraries shown".to_string(), "Tick the libraries on the left whose photos you want here.".into())
     } else {
@@ -821,7 +821,7 @@ unsafe fn paint_viewer(s: &mut State, g: &mut Gfx, fonts: &Fonts) {
         }
         None => {
             let gone = preview.as_ref().is_some_and(|c| s.canvas.failed.contains(c));
-            let say = if gone { "This picture can't be read here yet." } else { "Loadingâ€¦" };
+            let say = if gone { "This picture can't be read here yet." } else { "Loading…" };
             g.text(say, &fonts.centered, area, rgba(0.85, 0.85, 0.85, 1.0));
         }
     }
@@ -1221,7 +1221,7 @@ fn context_items(s: &mut State, at: Option<(f32, f32)>) -> Vec<(i32, &'static st
     if s.canvas.viewer.is_some() {
         let fav = selected_photos(s).first().is_some_and(|p| p.favorite());
         items.push((app::ID_FAV, "Favourite", fav));
-        items.push((app::ID_ADD, "Add to albumsâ€¦", false));
+        items.push((app::ID_ADD, "Add to albums…", false));
         if matches!(s.view, View::Album(_)) {
             items.push((app::ID_COVER, "Make the album's cover", false));
         }
@@ -1254,7 +1254,7 @@ fn context_items(s: &mut State, at: Option<(f32, f32)>) -> Vec<(i32, &'static st
             items.push((0, "", false));
         }
         items.push((app::ID_FAV, "Favourite", chosen.iter().all(|p| p.favorite())));
-        items.push((app::ID_ADD, "Add to albumsâ€¦", false));
+        items.push((app::ID_ADD, "Add to albums…", false));
         if matches!(s.view, View::Album(_)) {
             items.push((app::ID_REMOVE, "Remove from the album", false));
             if chosen.len() == 1 {
@@ -1432,7 +1432,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             app::with(|s| {
                 let (x, y) = (s.canvas.dips(x), s.canvas.dips(y));
                 if let Some(v) = s.canvas.viewer.as_mut() {
-                    // In to 2.5Ã— where clicked, or back out to the whole photo.
+                    // In to 2.5× where clicked, or back out to the whole photo.
                     if v.zoom > 1.0 {
                         v.zoom = 1.0;
                         v.pan = (0.0, 0.0);

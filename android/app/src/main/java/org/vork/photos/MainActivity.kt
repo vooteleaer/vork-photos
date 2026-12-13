@@ -150,11 +150,16 @@ class Gallery(val context: Context) {
             runCatching {
                 val begun = JSONObject(core { Core.photosBegin(JSONArray(listOf(ns)).toString()) })
                 if (begun.has("error")) error(begun.optString("error"))
+                val id = begun.getLong("id")
                 val count = begun.getInt("count")
-                var offset = 0
-                while (offset < count) {
-                    all.addAll(Photo.list(core { Core.photosPage(offset, PHOTO_PAGE) }).getOrThrow())
-                    offset += PHOTO_PAGE
+                try {
+                    var offset = 0
+                    while (offset < count) {
+                        all.addAll(Photo.list(core { Core.photosPage(id, offset, PHOTO_PAGE) }).getOrThrow())
+                        offset += PHOTO_PAGE
+                    }
+                } finally {
+                    core { Core.photosEnd(id) }
                 }
             }.onSuccess {
                 all.sortWith(compareByDescending<Photo> { it.whenTaken }.thenBy { it.id })

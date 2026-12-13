@@ -142,28 +142,43 @@ pub extern "system" fn Java_org_vork_photos_Core_photos<'l>(mut env: JNIEnv<'l>,
     out(&mut env, r.to_string())
 }
 
-/// The photos of `libraries` kept as the list [`Java_org_vork_photos_Core_photosPage`]
-/// hands out in pages (ADR-0040): `{"count": N}`, or `{"error": …}`.
+/// The photos of `libraries` kept as a list of this load's own, which
+/// [`Java_org_vork_photos_Core_photosPage`] hands out in pages until
+/// `photosEnd` (ADR-0040): `{"id": ID, "count": N}`, or `{"error": …}`.
 #[no_mangle]
 pub extern "system" fn Java_org_vork_photos_Core_photosBegin<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>) -> jstring {
     let libraries = list(&mut env, &libraries);
     let r = with(|l| match l.photos(&libraries) {
-        Ok(p) => json!({ "count": PHOTO_PAGES.lock().unwrap().begin(p.iter().map(photo_json).collect()) }),
+        Ok(p) => {
+            let (id, count) = PHOTO_PAGES.lock().unwrap().begin(p.iter().map(photo_json).collect());
+            json!({ "id": id, "count": count })
+        }
         Err(e) => json!({ "error": e }),
     });
     out(&mut env, r.to_string())
 }
 
-/// Photos `offset .. offset + limit` of the list the last `photosBegin` kept, as a JSON array.
+/// Photos `offset .. offset + limit` of list `id` (`photosBegin`'s), as a
+/// JSON array; `{"error": …}` if it ended.
 #[no_mangle]
-pub extern "system" fn Java_org_vork_photos_Core_photosPage<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, offset: jint, limit: jint) -> jstring {
-    let page = PHOTO_PAGES.lock().unwrap().page(offset.max(0) as usize, limit.max(0) as usize);
-    out(&mut env, Value::Array(page).to_string())
+pub extern "system" fn Java_org_vork_photos_Core_photosPage<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, id: jlong, offset: jint, limit: jint) -> jstring {
+    let page = PHOTO_PAGES.lock().unwrap().page(id as u64, offset.max(0) as usize, limit.max(0) as usize);
+    let r = match page {
+        Some(p) => Value::Array(p),
+        None => json!({ "error": "the photo list ended" }),
+    };
+    out(&mut env, r.to_string())
 }
 
-/// The photo list pages are taken from.
-static PHOTO_PAGES: std::sync::Mutex<vork_photos_core::pages::Snapshot<Value>> =
-    std::sync::Mutex::new(vork_photos_core::pages::Snapshot::new());
+/// Lets list `id` go (its pages were taken).
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_photosEnd<'l>(_: JNIEnv<'l>, _: JClass<'l>, id: jlong) {
+    PHOTO_PAGES.lock().unwrap().end(id as u64);
+}
+
+/// The photo lists pages are taken from, one per load.
+static PHOTO_PAGES: std::sync::Mutex<vork_photos_core::pages::Snapshots<Value>> =
+    std::sync::Mutex::new(vork_photos_core::pages::Snapshots::new());
 
 /// Block `cap` of a record in `ns` if at most `max` bytes, else null.
 #[no_mangle]

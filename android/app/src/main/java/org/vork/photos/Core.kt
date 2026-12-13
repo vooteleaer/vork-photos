@@ -21,10 +21,12 @@ object Core {
     external fun libraries(): String
     /** Every picture in `libraries` (a JSON array), newest first, or `{"error"}`. */
     external fun photos(libraries: String): String
-    /** Keeps the photos of [libraries] for [photosPage]: `{"count": N}` or `{"error": …}` (ADR-0040). */
+    /** Keeps the photos of [libraries] as a list of this load's own: `{"id", "count"}` or `{"error"}` (ADR-0040). */
     external fun photosBegin(libraries: String): String
-    /** Photos [offset] until [offset] + [limit] of the list [photosBegin] kept, as a JSON array. */
-    external fun photosPage(offset: Int, limit: Int): String
+    /** Photos [offset] until [offset] + [limit] of list [id], as a JSON array, or `{"error"}`. */
+    external fun photosPage(id: Long, offset: Int, limit: Int): String
+    /** Lets list [id] go. */
+    external fun photosEnd(id: Long)
     /** Block `cap` of a record in `ns` if at most `max` bytes, else null. */
     external fun read(ns: String, cap: String, max: Long): ByteArray?
     /** Bytes `offset..offset + len` of block `cap` of a record in `ns` (a video played as it comes), or null. */

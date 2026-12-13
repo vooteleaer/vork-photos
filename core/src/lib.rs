@@ -6,6 +6,8 @@
 //! are the user's contacts (`person:<contact id>`, ADR-0024). Front ends
 //! share this.
 
+pub mod pages;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 

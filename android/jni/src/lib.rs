@@ -142,6 +142,29 @@ pub extern "system" fn Java_org_vork_photos_Core_photos<'l>(mut env: JNIEnv<'l>,
     out(&mut env, r.to_string())
 }
 
+/// The photos of `libraries` kept as the list [`Java_org_vork_photos_Core_photosPage`]
+/// hands out in pages (ADR-0040): `{"count": N}`, or `{"error": …}`.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_photosBegin<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>) -> jstring {
+    let libraries = list(&mut env, &libraries);
+    let r = with(|l| match l.photos(&libraries) {
+        Ok(p) => json!({ "count": PHOTO_PAGES.lock().unwrap().begin(p.iter().map(photo_json).collect()) }),
+        Err(e) => json!({ "error": e }),
+    });
+    out(&mut env, r.to_string())
+}
+
+/// Photos `offset .. offset + limit` of the list the last `photosBegin` kept, as a JSON array.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_photosPage<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, offset: jint, limit: jint) -> jstring {
+    let page = PHOTO_PAGES.lock().unwrap().page(offset.max(0) as usize, limit.max(0) as usize);
+    out(&mut env, Value::Array(page).to_string())
+}
+
+/// The photo list pages are taken from.
+static PHOTO_PAGES: std::sync::Mutex<vork_photos_core::pages::Snapshot<Value>> =
+    std::sync::Mutex::new(vork_photos_core::pages::Snapshot::new());
+
 /// Block `cap` of a record in `ns` if at most `max` bytes, else null.
 #[no_mangle]
 pub extern "system" fn Java_org_vork_photos_Core_read<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, ns: JString<'l>, cap: JString<'l>, max: jlong) -> jbyteArray {
@@ -355,4 +378,13 @@ pub extern "system" fn Java_org_vork_photos_Core_crashReport<'l>(mut env: JNIEnv
 
 fn text(env: &mut JNIEnv, s: &JString) -> String {
     env.get_string(s).map(Into::into).unwrap_or_default()
+}
+
+/// Keeps libvork's query cache in `path` (the app's cache folder), so the
+/// next start asks vorkd only what changed since (ADR-0040).
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_keepQueryCache<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, path: JString<'l>) {
+    if let Ok(path) = env.get_string(&path) {
+        libvork::keep_query_cache(std::path::PathBuf::from(String::from(path)));
+    }
 }

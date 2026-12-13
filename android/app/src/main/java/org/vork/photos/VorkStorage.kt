@@ -40,6 +40,7 @@ object VorkStorage {
     fun start(context: Context) {
         this.context = context.applicationContext
         Core.init(VorkStorage::class.java)
+        Core.keepQueryCache(java.io.File(this.context.cacheDir, "queries.bin").path)
     }
 
     private val connection = object : ServiceConnection {

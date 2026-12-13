@@ -127,6 +127,9 @@ class Gallery(val context: Context) {
         prefs().edit().putStringSet("hidden", hidden.toSet()).apply()
     }
 
+    /** How many photos cross from the native side at a time. */
+    private val PHOTO_PAGE = 2000
+
     suspend fun load() {
         val answer = core { Core.libraries() }
         if (answer.trimStart().startsWith("{")) {
@@ -143,8 +146,17 @@ class Gallery(val context: Context) {
         names.forEachIndexed { i, ns ->
             reading = "Reading libraries… $ns (${i + 1} of ${names.size})"
             progress = i.toFloat() / names.size
-            Photo.list(core { Core.photos(JSONArray(listOf(ns)).toString()) }).onSuccess { list ->
-                all.addAll(list)
+            // In pages: a library of 30 000 photos as one string ran a tablet out of memory.
+            runCatching {
+                val begun = JSONObject(core { Core.photosBegin(JSONArray(listOf(ns)).toString()) })
+                if (begun.has("error")) error(begun.optString("error"))
+                val count = begun.getInt("count")
+                var offset = 0
+                while (offset < count) {
+                    all.addAll(Photo.list(core { Core.photosPage(offset, PHOTO_PAGE) }).getOrThrow())
+                    offset += PHOTO_PAGE
+                }
+            }.onSuccess {
                 all.sortWith(compareByDescending<Photo> { it.whenTaken }.thenBy { it.id })
                 photos = all.toList()
             }.onFailure { error = it.message ?: "" }

@@ -15,10 +15,16 @@ object Core {
 
     /** `storage`: the class whose static `connect()` gives connections. */
     external fun init(storage: Class<*>)
+    /** Keeps the query cache in [path] across starts (ADR-0040). */
+    external fun keepQueryCache(path: String)
     /** The libraries this app may use: `[{name, writable}]`, or `{"error"}`. */
     external fun libraries(): String
     /** Every picture in `libraries` (a JSON array), newest first, or `{"error"}`. */
     external fun photos(libraries: String): String
+    /** Keeps the photos of [libraries] for [photosPage]: `{"count": N}` or `{"error": …}` (ADR-0040). */
+    external fun photosBegin(libraries: String): String
+    /** Photos [offset] until [offset] + [limit] of the list [photosBegin] kept, as a JSON array. */
+    external fun photosPage(offset: Int, limit: Int): String
     /** Block `cap` of a record in `ns` if at most `max` bytes, else null. */
     external fun read(ns: String, cap: String, max: Long): ByteArray?
     /** Bytes `offset..offset + len` of block `cap` of a record in `ns` (a video played as it comes), or null. */

@@ -141,7 +141,7 @@ fn request(libraries: &[String], spec: &Spec, pos: u64, len: u64) -> Request {
     let mut len = len;
     match spec {
         Spec::Timeline => {}
-        Spec::Album(names) => terms.push(names.iter().map(|n| format!("album={n}")).collect::<Vec<_>>().join(" | ")),
+        Spec::Album(names) => terms.push(names.iter().map(|n| format!("album=\"{n}\"")).collect::<Vec<_>>().join(" | ")),
         Spec::Person(id) => terms.push(format!("has:person:{id}")),
         Spec::Library => len = 0,
     }
@@ -360,7 +360,7 @@ mod tests {
         assert_eq!(window, WindowSpec::Start { pos: 4, len: 20 });
 
         let Request::ViewOpen { terms, .. } = request(&libs, &Spec::Album(vec!["A".into(), "a".into()]), 0, 5) else { panic!() };
-        assert_eq!(terms, vec![PHOTO_FILTER.to_string(), "album=A | album=a".to_string()]);
+        assert_eq!(terms, vec![PHOTO_FILTER.to_string(), "album=\"A\" | album=\"a\"".to_string()]);
         let Request::ViewOpen { terms, .. } = request(&libs, &Spec::Person("c1".into()), 0, 5) else { panic!() };
         assert_eq!(terms[1], "has:person:c1");
         let Request::ViewOpen { window, .. } = request(&libs, &Spec::Library, 3, 50) else { panic!() };

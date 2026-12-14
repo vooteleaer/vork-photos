@@ -393,6 +393,16 @@ impl Library {
         Ok(out)
     }
 
+    /// One photo, by where it is: a single record read (a contact's chosen
+    /// profile photo, say). `None` when there's no such record.
+    pub fn photo(&self, ns: &str, id: &str) -> Result<Option<Photo>, String> {
+        let mut c = self.client()?;
+        match self.call(&mut c, Request::RecordGet { ns: ns.into(), id: id.into() })? {
+            Response::Records { records } => Ok(records.first().map(|r| Photo::from_record(ns, r))),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
     /// The bytes of a photo's block for `role` (`thumb`, `preview`), at most `max`.
     pub fn image(&self, photo: &Photo, role: &str, max: u64) -> Option<Vec<u8>> {
         self.read(&photo.ns, photo.block(role)?, max)

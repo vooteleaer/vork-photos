@@ -34,6 +34,8 @@ object Core {
     external fun groupClose(view: Long)
     /** The albums: `[{name, count, variants, cover}]`. */
     external fun albums(libraries: String): String
+    /** One photo by where it is (a single record read): its JSON, `null`, or `{"error"}`. */
+    external fun photo(ns: String, id: String): String
     /** Block `cap` of a record in `ns` if at most `max` bytes, else null. */
     external fun read(ns: String, cap: String, max: Long): ByteArray?
     /** Bytes `offset..offset + len` of block `cap` of a record in `ns` (a video played as it comes), or null. */

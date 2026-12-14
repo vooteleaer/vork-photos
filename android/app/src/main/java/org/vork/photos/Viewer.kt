@@ -83,18 +83,41 @@ fun Viewer(gallery: Gallery, source: RowSource, start: Int, close: () -> Unit, o
     val pager = rememberPagerState(initialPage = start.coerceIn(0, (source.total - 1).coerceAtLeast(0))) { source.total }
     // The photo shown and its neighbours are read (the source keeps the pages around them).
     LaunchedEffect(source) {
+        val trouble = gallery.Trouble()
         snapshotFlow { source.version to pager.currentPage }.collect { (_, page) ->
             for (i in listOf(page, page + 1, page - 1)) {
                 if (i !in 0 until source.total || source.get(i) != null) continue
                 try {
                     source.ensure(i)
+                    trouble.over()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    gallery.error = e.message ?: e.toString()
+                    trouble.show(e)
                 }
                 break
             }
+        }
+    }
+    // The photo shown stays shown when photos come or go before it (the backup adds new ones first).
+    LaunchedEffect(source) {
+        var shown: Pair<String, String>? = null
+        var shownAt = -1
+        snapshotFlow { source.version to pager.currentPage }.collect { (_, page) ->
+            val here = source.get(page)
+            val was = shown
+            if (was != null && page == shownAt && !pager.isScrollInProgress && (here == null || here.ns != was.first || here.id != was.second)) {
+                val at = source.indexOf(was.first, was.second, page)
+                if (at != null && at != page) {
+                    pager.scrollToPage(at)
+                    shownAt = at
+                    return@collect
+                }
+            }
+            // Swiped to a page not read yet: nothing to keep until it's there.
+            val swiped = page != shownAt
+            shownAt = page
+            if (here != null) shown = here.ns to here.id else if (swiped) shown = null
         }
     }
     // Read here so the pages are drawn again when rows come or change.

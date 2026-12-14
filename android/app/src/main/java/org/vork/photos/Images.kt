@@ -204,8 +204,9 @@ object Images {
 
     /**
      * `person`'s profile picture, `side` pixels square: their own picture,
-     * else cut from `first` (the newest photo they're in, from the people
-     * view) around their face on it, if it says where; else null.
+     * else cut from the photo they chose (`photo`, around `photo.face`; read
+     * by itself), else from `first` (the newest photo they're in, from the
+     * people view) around their face on it, if it says where; else null.
      */
     suspend fun face(person: Person, first: Photo?, side: Int): Bitmap? {
         val key = "face:${person.ns}/${person.id}@$side"
@@ -217,10 +218,12 @@ object Images {
             cache.put(key, cut)
             return cut
         }
-        val photo = first ?: return null
+        val chosen = person.photo?.let { id ->
+            if (first != null && first.ns == person.ns && first.id == id) first else withContext(reads) { chosenPhoto(person.ns, id) }
+        }
+        val photo = chosen ?: first ?: return null
         val tagged = photo.people.firstOrNull { it.id == person.id }?.face
-        // Their profile photo's face, when the newest one is it.
-        val face = if (photo.ns == person.ns && photo.id == person.photo) person.face ?: tagged else tagged
+        val face = if (photo === chosen) person.face ?: tagged else tagged
         // A face is small on a photo of many: from the preview, not the thumbnail.
         val picture = best(photo, if (face != null) 1800 else side) ?: return null
         val cut = withContext(Dispatchers.Default) {
@@ -231,6 +234,12 @@ object Images {
         cache.put(key, cut)
         return cut
     }
+
+    /** A contact's chosen photo, read by itself; null if it's gone or unreadable. */
+    private fun chosenPhoto(ns: String, id: String): Photo? = runCatching {
+        val answer = Core.photo(ns, id)
+        if (answer.trimStart().startsWith("{\"error\"")) null else JSONObject(answer).let { Photo.of(it) }
+    }.getOrNull()
 
     /** Decoded at most about `side` on its longest side, turned as its EXIF says. */
     fun decode(bytes: ByteArray, side: Int): Bitmap? {

@@ -308,6 +308,19 @@ pub extern "system" fn Java_org_vork_photos_Core_albums<'l>(mut env: JNIEnv<'l>,
     out(&mut env, r.unwrap_or_else(|e| json!({ "error": e })).to_string())
 }
 
+/// One photo by where it is (one record read): its JSON, `null` if there's
+/// none, or `{"error"}`.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_photo<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, ns: JString<'l>, id: JString<'l>) -> jstring {
+    let (ns, id) = (arg(&mut env, &ns), arg(&mut env, &id));
+    let r = match with(|l| l.photo(&ns, &id)) {
+        Ok(Some(p)) => photo_json(&p),
+        Ok(None) => Value::Null,
+        Err(e) => json!({ "error": e }),
+    };
+    out(&mut env, r.to_string())
+}
+
 /// Block `cap` of a record in `ns` if at most `max` bytes, else null.
 #[no_mangle]
 pub extern "system" fn Java_org_vork_photos_Core_read<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, ns: JString<'l>, cap: JString<'l>, max: jlong) -> jbyteArray {

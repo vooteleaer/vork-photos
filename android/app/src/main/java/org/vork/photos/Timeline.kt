@@ -104,6 +104,7 @@ fun Timeline(gallery: Gallery, source: RowSource, layout: TimelineLayout?, open:
     val grid = rememberLazyGridState()
     // The rows the grid shows are read; again when the view or the layout changes.
     LaunchedEffect(source, layout) {
+        val trouble = gallery.Trouble()
         snapshotFlow { source.version to grid.layoutInfo.visibleItemsInfo.map { it.index } }.collect { (version, visible) ->
             if (version == 0) return@collect
             val n = layout?.cells ?: source.total
@@ -112,11 +113,49 @@ fun Timeline(gallery: Gallery, source: RowSource, layout: TimelineLayout?, open:
                 if (source.get(r) != null) continue
                 try {
                     source.ensure(r)
+                    trouble.over()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    gallery.error = e.message ?: e.toString()
+                    trouble.show(e)
                 }
+            }
+        }
+    }
+    // The same photos stay on screen when photos come or go above them (or a day's heading does).
+    val place = remember(source) { Place() }
+    LaunchedEffect(source, layout) {
+        snapshotFlow { source.version to grid.firstVisibleItemIndex }.collect { (_, first) ->
+            val cellOf = { row: Int -> layout?.cellOf(row) ?: row }
+            val n = layout?.cells ?: source.total
+            val id = place.id
+            if (id != null && place.first == first && !grid.isScrollInProgress && n > 0) {
+                val here = source.get(place.row)
+                val row = if (here != null && here.ns == place.ns && here.id == id) place.row else source.indexOf(place.ns, id, place.row)
+                if (row != null) {
+                    val moved = cellOf(row) - place.cell
+                    if (moved != 0) {
+                        val target = (first + moved).coerceIn(0, n - 1)
+                        grid.scrollToItem(target, grid.firstVisibleItemScrollOffset)
+                        place.first = target
+                        place.cell = cellOf(row)
+                        place.row = row
+                        return@collect
+                    }
+                }
+            }
+            // The first photo on screen, to keep there.
+            place.first = first
+            place.id = null
+            for (item in grid.layoutInfo.visibleItemsInfo.sortedBy { it.index }) {
+                if (item.index >= n) break
+                val row = (cellAt(item.index) as? TimelineCell.Pic)?.row ?: continue
+                val p = source.get(row) ?: continue
+                place.ns = p.ns
+                place.id = p.id
+                place.row = row
+                place.cell = item.index
+                break
             }
         }
     }
@@ -215,11 +254,12 @@ fun Timeline(gallery: Gallery, source: RowSource, layout: TimelineLayout?, open:
         val list = selected.values.map { gallery.look(it) ?: it }
         scope.launch {
             val refs = JSONArray(list.map { it.ref() }).toString()
-            val errs = albums.map { a -> core { Core.fileInAlbum(refs, a.name, true) } }.filter { it.isNotEmpty() }.toMutableList()
-            // An album in one library takes its new photos there (the first such, if several).
-            val to = if (errs.isNotEmpty()) null else albums.firstNotNullOfOrNull { a ->
+            // An album in one library takes its new photos there (the first such, if several):
+            // asked before filing, which may put the album in a second library for a moment.
+            val to = albums.firstNotNullOfOrNull { a ->
                 gallery.albums.find { it.name.equals(a.name, true) }?.let { runCatching { gallery.librariesOf(it) }.getOrNull()?.singleOrNull() }
             }
+            val errs = albums.map { a -> core { Core.fileInAlbum(refs, a.name, true) } }.filter { it.isNotEmpty() }.toMutableList()
             val away = if (errs.isEmpty() && to != null) list.filter { it.ns != to } else emptyList()
             if (away.isNotEmpty()) core { Core.movePhotos(JSONArray(away.map { it.ref() }).toString(), to!!) }.let { if (it.isNotEmpty()) errs += it }
             if (errs.isEmpty()) {
@@ -231,6 +271,15 @@ fun Timeline(gallery: Gallery, source: RowSource, layout: TimelineLayout?, open:
             }
         }
     }
+}
+
+/** Where the grid is: the first photo on screen, its row and cell, and the first cell shown. */
+private class Place {
+    var ns = ""
+    var id: String? = null
+    var row = 0
+    var cell = 0
+    var first = 0
 }
 
 /** A picture's thumbnail, read when shown. */

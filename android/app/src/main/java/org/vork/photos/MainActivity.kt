@@ -323,18 +323,40 @@ class Gallery(val context: Context) {
         libraryViews.values.forEach { s -> launch { follow(s) } }
     }
 
-    /** Runs [step] again and again until [done]; errors show, and it tries again a little later. */
+    /**
+     * Runs [step] again and again until [done]; an error shows, and it tries
+     * again a little later. The error it showed goes once a step works again.
+     */
     private suspend fun keep(done: () -> Boolean, step: suspend () -> Unit) {
+        val trouble = Trouble()
         while (!done()) {
             try {
                 step()
+                trouble.over()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (done()) return
-                error = e.message ?: e.toString()
+                trouble.show(e)
                 delay(5_000)
             }
+        }
+    }
+
+    /** An error one loop shows, taken away when that loop works again (unless another took its place). */
+    inner class Trouble {
+        private var shown: String? = null
+
+        fun show(e: Exception) {
+            val m = e.message ?: e.toString()
+            error = m
+            shown = m
+        }
+
+        fun over() {
+            val m = shown ?: return
+            if (error == m) error = ""
+            shown = null
         }
     }
 }
@@ -410,15 +432,21 @@ fun App() {
     DisposableEffect(sub) { onDispose { sub?.let { gallery.release(it) } } }
     LaunchedEffect(sub) {
         val s = sub ?: return@LaunchedEffect
+        // Its error goes with the screen.
+        val trouble = gallery.Trouble()
         try {
-            s.open()
-            s.ensure(0)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            gallery.error = e.message ?: e.toString()
+            try {
+                s.open()
+                s.ensure(0)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                trouble.show(e)
+            }
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { gallery.follow(s) }
+        } finally {
+            trouble.over()
         }
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { gallery.follow(s) }
     }
     // The viewer's photos went with a reload: back to the grid.
     LaunchedEffect(viewing, gallery.timeline, sub) {

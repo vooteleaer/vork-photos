@@ -33,6 +33,15 @@ private class FakeApi(n: Int) : ViewApi {
 
     /** Answers queued for the next waits. */
     val waits = ArrayDeque<String>()
+    /** The window length each wait asked for. */
+    val waitLens = ArrayList<Long>()
+
+    /** The daemon's rows change: [id] inserted at [pos], now version+1. */
+    fun insert(pos: Int, id: String) {
+        rows.add(pos, id)
+        history[version] = JSONObject().put("op", "insert").put("pos", pos).put("row", JSONObject.NULL)
+        version++
+    }
 
     private fun page(view: Long, pos: Long, len: Long): String {
         val a = JSONArray()
@@ -56,7 +65,7 @@ private class FakeApi(n: Int) : ViewApi {
     }
 
     override fun viewWait(view: Long, version: Long, pos: Long, len: Long, timeoutMs: Long): String =
-        waits.removeFirstOrNull() ?: run {
+        waits.removeFirstOrNull().also { waitLens.add(len) } ?: run {
             val ops = JSONArray()
             for (v in version until this.version) ops.put(history.getValue(v))
             JSONObject().put("version", this.version).put("total", rows.size).put("ops", ops).toString()
@@ -189,5 +198,33 @@ class ViewsTest {
         assertEquals(1, api.opens.size)
         assertTrue(s.closed)
         assertNull(s.get(0))
+    }
+
+    @Test
+    fun index_of_finds_a_photo_after_inserts_above_it() = runBlocking {
+        val api = FakeApi(50)
+        val s = source(api, pageSize = 20)
+        s.open()
+        s.ensure(0)
+        assertEquals(10, s.indexOf("lib", "p10", 10))
+        api.insert(0, "new1")
+        api.insert(0, "new2")
+        s.waitAndApply(10)
+        assertEquals(12, s.indexOf("lib", "p10", 10))
+        assertNull(s.indexOf("lib", "p49", 10))
+    }
+
+    @Test
+    fun count_views_wait_for_no_rows() = runBlocking {
+        val api = FakeApi(30)
+        val count = RowSource(listOf("lib"), JSONObject().put("library", true), api, 200, 8, Dispatchers.Unconfined)
+        count.open()
+        count.waitAndApply(10)
+        val timeline = source(api)
+        timeline.open()
+        timeline.ensure(0)
+        timeline.waitAndApply(10)
+        assertEquals(listOf(0L, 600L), api.waitLens)
+        assertEquals(30, count.total)
     }
 }

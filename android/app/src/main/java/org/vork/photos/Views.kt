@@ -128,6 +128,13 @@ class RowSource(
         return p
     }
 
+    /** Where photo [ns]/[id] is among the rows held, the nearest to [near] if twice; null if not held. */
+    fun indexOf(ns: String, id: String, near: Int): Int? =
+        rows.entries.filter { it.value.ns == ns && it.value.id == id }.minByOrNull { kotlin.math.abs(it.key - near) }?.key
+
+    /** A count only (`{"library":true}`): no rows, its waits ask for none. */
+    private val countOnly = spec.optBoolean("library")
+
     /** How many pages hold rows now. */
     fun heldPages(): Int = rows.keys.map { it / pageSize }.toSet().size
 
@@ -246,7 +253,7 @@ class RowSource(
         val v = view
         val sent = viewVersion
         val answer = try {
-            parse(withContext(io) { api.viewWait(v, sent, pos.toLong(), (3 * pageSize).toLong(), timeoutMs) })
+            parse(withContext(io) { api.viewWait(v, sent, pos.toLong(), if (countOnly) 0L else (3 * pageSize).toLong(), timeoutMs) })
         } catch (e: ViewException) {
             if (closed) return
             if (!isGone(e)) throw e

@@ -227,4 +227,44 @@ class ViewsTest {
         assertEquals(listOf(0L, 600L), api.waitLens)
         assertEquals(30, count.total)
     }
+
+    @Test
+    fun inserts_at_row_0_keep_the_tracked_photo_on_the_top_line() {
+        val g = GridLines(null, 4)
+        var top = 8
+        var row = 8
+        val tops = ArrayList<Int>()
+        repeat(4) {
+            val now = row + 1
+            top = keepTop(g, top, row, g, now)
+            row = now
+            tops.add(top)
+            assertEquals(g.lineStart(g.cellOf(row)), top)
+        }
+        assertEquals(listOf(8, 8, 8, 12), tops)
+    }
+
+    @Test
+    fun a_new_day_above_keeps_the_tracked_photo_on_the_top_line() {
+        val old = GridLines(TimelineLayout(listOf("2024-08-02" to 3, "2024-08-01" to 5)), 4)
+        // Row 5 is the third photo of 1 August: cell 7, on the line starting at 5.
+        assertEquals(7, old.cellOf(5))
+        assertEquals(5, old.lineStart(7))
+        val new = GridLines(TimelineLayout(listOf("2024-08-03" to 1, "2024-08-02" to 3, "2024-08-01" to 5)), 4)
+        assertEquals(7, keepTop(old, 5, 5, new, 6))
+        assertEquals(new.lineStart(new.cellOf(6)), 7)
+    }
+
+    @Test
+    fun a_day_emptied_above_keeps_the_tracked_photo_and_the_heading_over_it() {
+        val old = GridLines(TimelineLayout(listOf("a" to 2, "b" to 3)), 4)
+        // Row 3: day b's second photo, cell 5, line 4; b's heading (cell 3) is the top line.
+        assertEquals(5, old.cellOf(3))
+        assertEquals(4, keepTop(old, 4, 3, old, 3))
+        val new = GridLines(TimelineLayout(listOf("b" to 3)), 4)
+        // With the photo's line at the top: its line in the new layout.
+        assertEquals(1, keepTop(old, 4, 3, new, 1))
+        // With the heading at the top, one line above the photo: the heading stays at the top.
+        assertEquals(0, keepTop(old, 3, 3, new, 1))
+    }
 }

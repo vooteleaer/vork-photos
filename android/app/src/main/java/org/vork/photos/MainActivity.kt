@@ -159,6 +159,8 @@ class Gallery(val context: Context) {
     /** Where views are let go: not cancelled with a screen. */
     private val background = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val loading = Mutex()
+    /** The error each view's loop showed, by the view (kept across the loops' restarts). */
+    private val troubles = HashMap<Any, Trouble>()
 
     private fun prefs() = context.getSharedPreferences("gallery", Context.MODE_PRIVATE)
 
@@ -195,10 +197,12 @@ class Gallery(val context: Context) {
 
     /** Lets a view go, off Main. */
     fun release(source: RowSource) {
+        troubles.remove(source)?.over()
         background.launch { runCatching { source.release() } }
     }
 
     private fun release(source: GroupSource) {
+        troubles.remove(source)?.over()
         background.launch { runCatching { source.release() } }
     }
 
@@ -296,15 +300,15 @@ class Gallery(val context: Context) {
     private class Old(val timeline: RowSource?, val days: GroupSource?, val albums: GroupSource?, val people: GroupSource?, val counts: List<RowSource>)
 
     /** Waits on [s] while it's open, applying what it says (none if it never opened). */
-    suspend fun follow(s: RowSource) = keep({ s.closed || s.version == 0 }) { s.waitAndApply(60_000) }
+    suspend fun follow(s: RowSource) = keep(s, { s.closed || s.version == 0 }) { s.waitAndApply(60_000) }
 
     /** Follows every view the gallery holds, until cancelled (a new [generation], or the app leaves the screen). */
     suspend fun followAll() = coroutineScope {
         timeline?.let { s -> launch { follow(s) } }
-        days?.let { g -> launch { keep({ g.closed || g.version == 0 }) { g.waitAndApply(60_000) } } }
+        days?.let { g -> launch { keep(g, { g.closed || g.version == 0 }) { g.waitAndApply(60_000) } } }
         albumsView?.let { g ->
             launch {
-                keep({ g.closed || g.version == 0 }) {
+                keep(g, { g.closed || g.version == 0 }) {
                     val v = g.version
                     g.waitAndApply(60_000)
                     if (g.version != v && !g.closed) refreshAlbums()
@@ -313,7 +317,7 @@ class Gallery(val context: Context) {
         }
         peopleView?.let { g ->
             launch {
-                keep({ g.closed || g.version == 0 }) {
+                keep(g, { g.closed || g.version == 0 }) {
                     val v = g.version
                     g.waitAndApply(60_000)
                     if (g.version != v && !g.closed) refreshPeople()
@@ -325,10 +329,12 @@ class Gallery(val context: Context) {
 
     /**
      * Runs [step] again and again until [done]; an error shows, and it tries
-     * again a little later. The error it showed goes once a step works again.
+     * again a little later. The error it showed goes once a step works again,
+     * or once [source] is let go: its [Trouble] outlives the loop (stopped
+     * when the app leaves the screen, begun again when it's back).
      */
-    private suspend fun keep(done: () -> Boolean, step: suspend () -> Unit) {
-        val trouble = Trouble()
+    private suspend fun keep(source: Any, done: () -> Boolean, step: suspend () -> Unit) {
+        val trouble = troubles.getOrPut(source) { Trouble() }
         while (!done()) {
             try {
                 step()

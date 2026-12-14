@@ -82,8 +82,8 @@ fun Viewer(gallery: Gallery, source: RowSource, start: Int, close: () -> Unit, o
     val scope = rememberCoroutineScope()
     val pager = rememberPagerState(initialPage = start.coerceIn(0, (source.total - 1).coerceAtLeast(0))) { source.total }
     // The photo shown and its neighbours are read (the source keeps the pages around them).
+    val trouble = remember(source) { gallery.Trouble() }
     LaunchedEffect(source) {
-        val trouble = gallery.Trouble()
         snapshotFlow { source.version to pager.currentPage }.collect { (_, page) ->
             for (i in listOf(page, page + 1, page - 1)) {
                 if (i !in 0 until source.total || source.get(i) != null) continue

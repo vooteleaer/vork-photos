@@ -507,4 +507,47 @@ class TimelineLayout(private val days: List<Pair<String, Int>>) {
 
     /** `YYYY-MM` of the day at [cell], "" when undated. */
     fun monthAt(cell: Int): String = days[dayOfCell(cell)].first.take(7)
+
+    /** The first cell of the grid line [cell] is on, [columns] to a line: a heading is a line of its own, each day's photos start a line. */
+    fun lineStart(cell: Int, columns: Int): Int {
+        if (days.isEmpty()) return cell - cell % columns
+        val d = dayOfCell(cell)
+        val h = headCell[d]
+        if (cell <= h) return h
+        return h + 1 + (cell - h - 1) / columns * columns
+    }
 }
+
+/** A grid's lines: [columns] to a line, laid out by [layout] (days with headings), or none (cell i is row i). */
+class GridLines(val layout: TimelineLayout?, val columns: Int) {
+    fun cellOf(row: Int): Int = layout?.cellOf(row) ?: row
+
+    fun lineStart(cell: Int): Int = layout?.lineStart(cell, columns) ?: (cell - cell % columns)
+
+    /** The start of the line [k] lines above the one [cell] is on (0 at the top). */
+    fun linesUp(cell: Int, k: Int): Int {
+        var t = lineStart(cell)
+        repeat(k) { if (t > 0) t = lineStart(t - 1) }
+        return t
+    }
+
+    /** How many lines [cell] is below the line starting at [top] (0 if it's on it or above). */
+    fun linesBelow(top: Int, cell: Int): Int {
+        var t = lineStart(cell)
+        var k = 0
+        while (t > top && k < 1000) {
+            t = lineStart(t - 1)
+            k++
+        }
+        return k
+    }
+}
+
+/**
+ * Where the grid's top line starts after rows or days changed, so a photo
+ * tracked on screen stays as many lines below the top as it was: it was at
+ * [oldRow] under [old] with the top line at [oldTop]; it's now at [newRow]
+ * under [new].
+ */
+fun keepTop(old: GridLines, oldTop: Int, oldRow: Int, new: GridLines, newRow: Int): Int =
+    new.linesUp(new.cellOf(newRow), old.linesBelow(oldTop, old.cellOf(oldRow)))

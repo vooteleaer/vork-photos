@@ -103,8 +103,9 @@ fun Timeline(gallery: Gallery, source: RowSource, layout: TimelineLayout?, open:
     var deleting by remember { mutableStateOf(false) }
     val grid = rememberLazyGridState()
     // The rows the grid shows are read; again when the view or the layout changes.
+    // Kept across the loader's restarts (a new layout on every change), so the error it showed is the one it takes away.
+    val trouble = remember(source) { gallery.Trouble() }
     LaunchedEffect(source, layout) {
-        val trouble = gallery.Trouble()
         snapshotFlow { source.version to grid.layoutInfo.visibleItemsInfo.map { it.index } }.collect { (version, visible) ->
             if (version == 0) return@collect
             val n = layout?.cells ?: source.total
@@ -122,30 +123,33 @@ fun Timeline(gallery: Gallery, source: RowSource, layout: TimelineLayout?, open:
             }
         }
     }
-    // The same photos stay on screen when photos come or go above them (or a day's heading does).
+    // The same photos stay on screen when photos come or go above them (or a day's heading does):
+    // a photo near the top is tracked, and after a change the top line is put back as many lines above it.
     val place = remember(source) { Place() }
     LaunchedEffect(source, layout) {
+        val lines = GridLines(layout, COLUMNS)
         snapshotFlow { source.version to grid.firstVisibleItemIndex }.collect { (_, first) ->
-            val cellOf = { row: Int -> layout?.cellOf(row) ?: row }
             val n = layout?.cells ?: source.total
             val id = place.id
-            if (id != null && place.first == first && !grid.isScrollInProgress && n > 0) {
+            val before = place.lines
+            // The top line is where it was left: not scrolled by the user since.
+            if (id != null && before != null && place.top == first && !grid.isScrollInProgress && n > 0) {
                 val here = source.get(place.row)
                 val row = if (here != null && here.ns == place.ns && here.id == id) place.row else source.indexOf(place.ns, id, place.row)
                 if (row != null) {
-                    val moved = cellOf(row) - place.cell
-                    if (moved != 0) {
-                        val target = (first + moved).coerceIn(0, n - 1)
+                    val target = keepTop(before, place.top, place.row, lines, row).coerceIn(0, n - 1)
+                    place.row = row
+                    place.lines = lines
+                    if (target != first) {
+                        place.top = target
                         grid.scrollToItem(target, grid.firstVisibleItemScrollOffset)
-                        place.first = target
-                        place.cell = cellOf(row)
-                        place.row = row
-                        return@collect
                     }
+                    return@collect
                 }
             }
             // The first photo on screen, to keep there.
-            place.first = first
+            place.top = first
+            place.lines = lines
             place.id = null
             for (item in grid.layoutInfo.visibleItemsInfo.sortedBy { it.index }) {
                 if (item.index >= n) break
@@ -154,7 +158,6 @@ fun Timeline(gallery: Gallery, source: RowSource, layout: TimelineLayout?, open:
                 place.ns = p.ns
                 place.id = p.id
                 place.row = row
-                place.cell = item.index
                 break
             }
         }
@@ -193,7 +196,7 @@ fun Timeline(gallery: Gallery, source: RowSource, layout: TimelineLayout?, open:
         Box(Modifier.fillMaxSize()) {
             // Read here so the cells are drawn again when rows come or change.
             val version = source.version
-            LazyVerticalGrid(columns = GridCells.Fixed(4), state = grid, modifier = Modifier.fillMaxSize()) {
+            LazyVerticalGrid(columns = GridCells.Fixed(COLUMNS), state = grid, modifier = Modifier.fillMaxSize()) {
                 items(cells, key = { it }, span = { i -> GridItemSpan(if (cellAt(i) is TimelineCell.Heading) maxLineSpan else 1) }) { i ->
                     when (val c = cellAt(i)) {
                         is TimelineCell.Heading -> Text(dayLabel(c.day), style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(start = 12.dp, top = 16.dp, bottom = 6.dp))
@@ -273,13 +276,16 @@ fun Timeline(gallery: Gallery, source: RowSource, layout: TimelineLayout?, open:
     }
 }
 
-/** Where the grid is: the first photo on screen, its row and cell, and the first cell shown. */
+/** Photos to a line of the grid. */
+private const val COLUMNS = 4
+
+/** Where the grid is: a photo near the top (where, and its row), the top line's first cell, and the lines then. */
 private class Place {
     var ns = ""
     var id: String? = null
     var row = 0
-    var cell = 0
-    var first = 0
+    var top = 0
+    var lines: GridLines? = null
 }
 
 /** A picture's thumbnail, read when shown. */

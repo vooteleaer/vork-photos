@@ -3,6 +3,9 @@ package org.vork.photos
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.TreeMap
@@ -44,8 +47,14 @@ private fun isGone(e: ViewException) = e.message?.contains("no such view") == tr
 /**
  * A row view of vorkd that keeps only a window of its rows: the pages around
  * where the screen is, [keepPages] of them at most. Rows are held by their
- * position; ops from vorkd move them. Not thread safe: call it from one
- * coroutine at a time (the screen reads [get] on the main thread between).
+ * position; ops from vorkd move them.
+ *
+ * Threading: the suspend functions must be called from Main (Compose's
+ * scopes). Their blocking JNI calls run on [io]; every change to the held
+ * rows and to the Compose state happens back on the caller's dispatcher, so
+ * [get] on Main never races them. The rows held are always all of one
+ * version of the view: a page read at a newer version than the rows makes the
+ * other rows go (they are read again), so ops never apply twice.
  */
 class RowSource(
     val libraries: List<String>,
@@ -53,6 +62,7 @@ class RowSource(
     private val api: ViewApi = CoreViewApi,
     val pageSize: Int = 200,
     val keepPages: Int = 8,
+    private val io: CoroutineDispatcher = Dispatchers.IO,
 ) {
     /** How many rows the view has. */
     var total by mutableIntStateOf(0)
@@ -82,11 +92,19 @@ class RowSource(
 
     /** Opens the view (no rows yet: [ensure] reads them). */
     suspend fun open() {
-        val j = parse(api.viewOpen(libs, spec.toString(), 0, 0))
+        reopen()
+        bump()
+    }
+
+    /** Opens the view anew: no rows held, its version and total. */
+    private suspend fun reopen() {
+        val libs = libs
+        val spec = spec.toString()
+        val j = parse(withContext(io) { api.viewOpen(libs, spec, 0, 0) })
         view = j.getLong("view")
         viewVersion = j.getLong("version")
         total = j.getInt("total")
-        bump()
+        rows.clear()
     }
 
     /** The photo at [pos] if its page is held; else null, and the page is wanted. */
@@ -98,6 +116,8 @@ class RowSource(
 
     /** How many pages hold rows now. */
     fun heldPages(): Int = rows.keys.map { it / pageSize }.toSet().size
+
+    private fun valid(page: Int) = page == 0 || page * pageSize < total
 
     private fun complete(page: Int): Boolean {
         val from = page * pageSize
@@ -111,10 +131,42 @@ class RowSource(
         for (i in 0 until a.length()) rows[start + i] = Photo.of(a.getJSONObject(i))
     }
 
-    private fun loadPage(page: Int) {
-        val j = parse(api.viewRead(view, (page * pageSize).toLong(), pageSize.toLong()))
+    /** Reads [page]; if the daemon forgot the view, opens it anew and reads again. */
+    private suspend fun readPage(page: Int): JSONObject {
+        suspend fun once(): JSONObject {
+            val v = view
+            return parse(withContext(io) { api.viewRead(v, (page * pageSize).toLong(), pageSize.toLong()) })
+        }
+        return try {
+            once()
+        } catch (e: ViewException) {
+            if (!isGone(e)) throw e
+            reopen()
+            once()
+        }
+    }
+
+    private suspend fun loadPage(page: Int) {
+        val j = readPage(page)
+        val ver = j.getLong("version")
+        // Older than the rows held (another load got there first): read again.
+        if (ver < viewVersion) return
+        // Newer: the other rows are of a version gone by; they are read again.
+        if (ver > viewVersion) {
+            rows.clear()
+            viewVersion = ver
+        }
         total = j.getInt("total")
         store(j)
+    }
+
+    /** Reads the pages in [pages] that aren't held (again, if the view moved on meanwhile). */
+    private suspend fun fill(pages: List<Int>) {
+        repeat(6) {
+            val missing = pages.filter { valid(it) && !complete(it) }
+            if (missing.isEmpty()) return
+            for (p in missing) if (valid(p) && !complete(p)) loadPage(p)
+        }
     }
 
     /** Makes the page of [pos] and its neighbours held, and lets the least recent pages go. */
@@ -123,16 +175,15 @@ class RowSource(
         val centre = (pos.coerceAtLeast(0)) / pageSize
         lastPage = centre
         wantedPos = -1
-        val last = maxOf(0, (total - 1) / pageSize)
         var changed = false
-        for (p in (centre - 1)..(centre + 1)) {
-            if (p < 0 || p > last) continue
+        val wanted = ((centre - 1)..(centre + 1)).filter { it >= 0 && valid(it) }
+        for (p in wanted) {
             recent.remove(p)
             recent.add(p)
-            if (!complete(p)) {
-                loadPage(p)
-                changed = true
-            }
+        }
+        if (wanted.any { !complete(it) }) {
+            fill(wanted)
+            changed = true
         }
         // The pages just wanted are the newest; the oldest go.
         while (recent.size > keepPages) {
@@ -176,11 +227,15 @@ class RowSource(
     suspend fun waitAndApply(timeoutMs: Long) {
         if (view < 0) return
         val pos = maxOf(0, lastPage - 1) * pageSize
+        val v = view
+        val sent = viewVersion
         val answer = try {
-            parse(api.viewWait(view, viewVersion, pos.toLong(), (3 * pageSize).toLong(), timeoutMs))
+            parse(withContext(io) { api.viewWait(v, sent, pos.toLong(), (3 * pageSize).toLong(), timeoutMs) })
         } catch (e: ViewException) {
             if (!isGone(e)) throw e
             reopen()
+            fill(recent.toList())
+            bump()
             return
         }
         val reset = answer.optJSONObject("reset")
@@ -196,27 +251,16 @@ class RowSource(
             bump()
             return
         }
-        val v = answer.getLong("version")
-        if (v == viewVersion) return
+        val newVersion = answer.getLong("version")
+        // A load moved the rows to another version while this waited: these ops are of the one before.
+        if (viewVersion != sent || newVersion == viewVersion) return
         val ops = answer.getJSONArray("ops")
         for (i in 0 until ops.length()) apply(ops.getJSONObject(i))
-        viewVersion = v
+        viewVersion = newVersion
         total = answer.getInt("total")
         // Rows beyond the end are gone; rows that slid in without an op are read again.
         rows.tailMap(total, true).clear()
-        for (p in recent.toList()) if (p * pageSize < total && !complete(p)) loadPage(p)
-        bump()
-    }
-
-    /** The daemon forgot the view: open it again and read the held pages anew. */
-    private fun reopen() {
-        val held = recent.toList()
-        val j = parse(api.viewOpen(libs, spec.toString(), 0, 0))
-        view = j.getLong("view")
-        viewVersion = j.getLong("version")
-        total = j.getInt("total")
-        rows.clear()
-        for (p in held) if (p * pageSize < total || p == 0) loadPage(p)
+        fill(recent.toList())
         bump()
     }
 
@@ -235,8 +279,17 @@ data class PhotoGroup(val value: String, val count: Int, val first: Photo) {
     }
 }
 
-/** A whole group view, held: groups are few (days, albums, people), and the daemon tells what changes. */
-class GroupSource(val libraries: List<String>, val spec: String, private val api: ViewApi = CoreViewApi) {
+/**
+ * A whole group view, held: groups are few (days, albums, people), and the
+ * daemon tells what changes. Threading as [RowSource]: suspend functions from
+ * Main, the blocking calls on [io].
+ */
+class GroupSource(
+    val libraries: List<String>,
+    val spec: String,
+    private val api: ViewApi = CoreViewApi,
+    private val io: CoroutineDispatcher = Dispatchers.IO,
+) {
     var groups: List<PhotoGroup> by androidx.compose.runtime.mutableStateOf(emptyList())
         private set
 
@@ -247,33 +300,64 @@ class GroupSource(val libraries: List<String>, val spec: String, private val api
     private var viewVersion = 0L
     private val libs get() = JSONArray(libraries).toString()
 
-    private fun readAll(first: JSONObject): List<PhotoGroup> {
-        view = first.getLong("view")
-        viewVersion = first.getLong("version")
-        val total = first.getInt("total")
-        val all = ArrayList<PhotoGroup>()
-        fun take(j: JSONObject) {
-            val a = j.getJSONArray("groups")
-            for (i in 0 until a.length()) all.add(PhotoGroup.of(a.getJSONObject(i)))
+    private fun take(j: JSONObject, into: MutableList<PhotoGroup>) {
+        val a = j.getJSONArray("groups")
+        for (i in 0 until a.length()) into.add(PhotoGroup.of(a.getJSONObject(i)))
+    }
+
+    /** Opens the view and reads all its groups, all of one version. */
+    private suspend fun openAndRead() {
+        val libs = libs
+        var first = parse(withContext(io) { api.groupOpen(libs, spec, 0, 500) })
+        repeat(6) {
+            view = first.getLong("view")
+            val ver = first.getLong("version")
+            val total = first.getInt("total")
+            val all = ArrayList<PhotoGroup>()
+            take(first, all)
+            var same = true
+            while (all.size < total && same) {
+                val v = view
+                val at = all.size.toLong()
+                val j = try {
+                    parse(withContext(io) { api.groupRead(v, at, 500) })
+                } catch (e: ViewException) {
+                    if (!isGone(e)) throw e
+                    // The view went: begin again with a new one.
+                    first = parse(withContext(io) { api.groupOpen(libs, spec, 0, 500) })
+                    same = false
+                    null
+                }
+                if (j == null) break
+                if (j.getLong("version") != ver || j.getJSONArray("groups").length() == 0) {
+                    // It changed while reading (or ended short): begin again at the newer version.
+                    val v2 = view
+                    first = parse(withContext(io) { api.groupRead(v2, 0, 500) })
+                    same = false
+                } else {
+                    take(j, all)
+                }
+            }
+            if (same) {
+                viewVersion = ver
+                groups = all
+                return
+            }
         }
-        take(first)
-        while (all.size < total) {
-            val before = all.size
-            take(parse(api.groupRead(view, all.size.toLong(), 500)))
-            if (all.size == before) break
-        }
-        return all
+        throw ViewException("the group view kept changing")
     }
 
     suspend fun open() {
-        groups = readAll(parse(api.groupOpen(libs, spec, 0, 500)))
+        openAndRead()
         version += 1
     }
 
     suspend fun waitAndApply(timeoutMs: Long) {
         if (view < 0) return
+        val v = view
+        val sent = viewVersion
         val answer = try {
-            parse(api.groupWait(view, viewVersion, 0, 500, timeoutMs))
+            parse(withContext(io) { api.groupWait(v, sent, 0, 500, timeoutMs) })
         } catch (e: ViewException) {
             if (!isGone(e)) throw e
             open()
@@ -281,12 +365,18 @@ class GroupSource(val libraries: List<String>, val spec: String, private val api
         }
         val reset = answer.optJSONObject("reset")
         if (reset != null) {
-            groups = readAll(reset)
+            // A reset is a whole window of one version; take it, then the rest if there is more.
+            val all = ArrayList<PhotoGroup>()
+            take(reset, all)
+            if (all.size < reset.getInt("total")) openAndRead() else {
+                viewVersion = reset.getLong("version")
+                groups = all
+            }
             version += 1
             return
         }
-        val v = answer.getLong("version")
-        if (v == viewVersion) return
+        val newVersion = answer.getLong("version")
+        if (newVersion == viewVersion) return
         val list = groups.toMutableList()
         val ops = answer.getJSONArray("ops")
         for (i in 0 until ops.length()) {
@@ -300,7 +390,7 @@ class GroupSource(val libraries: List<String>, val spec: String, private val api
                 "remove" -> if (pos < list.size) list.removeAt(pos)
             }
         }
-        viewVersion = v
+        viewVersion = newVersion
         groups = list
         version += 1
     }

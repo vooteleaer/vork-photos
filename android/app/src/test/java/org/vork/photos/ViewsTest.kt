@@ -1,5 +1,6 @@
 package org.vork.photos
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -18,6 +19,18 @@ private class FakeApi(n: Int) : ViewApi {
     var version = 1L
     val opens = ArrayList<Long>()
     val reads = ArrayList<Long>()
+    /** What changed from version v to v+1, by v. */
+    val history = HashMap<Long, JSONObject>()
+    /** The next read answers "no such view". */
+    var forgetOnRead = false
+
+    /** The daemon's rows change: a remove at [pos], now version+1. */
+    fun remove(pos: Int) {
+        rows.removeAt(pos)
+        history[version] = JSONObject().put("op", "remove").put("pos", pos).put("row", JSONObject.NULL)
+        version++
+    }
+
     /** Answers queued for the next waits. */
     val waits = ArrayDeque<String>()
 
@@ -34,12 +47,20 @@ private class FakeApi(n: Int) : ViewApi {
     }
 
     override fun viewRead(view: Long, pos: Long, len: Long): String {
+        if (forgetOnRead) {
+            forgetOnRead = false
+            return """{"error":"no such view"}"""
+        }
         reads.add(pos)
         return page(view, pos, len)
     }
 
     override fun viewWait(view: Long, version: Long, pos: Long, len: Long, timeoutMs: Long): String =
-        waits.removeFirstOrNull() ?: JSONObject().put("version", version).put("total", rows.size).put("ops", JSONArray()).toString()
+        waits.removeFirstOrNull() ?: run {
+            val ops = JSONArray()
+            for (v in version until this.version) ops.put(history.getValue(v))
+            JSONObject().put("version", this.version).put("total", rows.size).put("ops", ops).toString()
+        }
 
     override fun viewClose(view: Long) {}
     override fun groupOpen(libraries: String, spec: String, pos: Long, len: Long) = error("unused")
@@ -50,7 +71,7 @@ private class FakeApi(n: Int) : ViewApi {
 
 class ViewsTest {
     private fun source(api: FakeApi, pageSize: Int = 200, keep: Int = 8) =
-        RowSource(listOf("lib"), JSONObject().put("timeline", true), api, pageSize, keep)
+        RowSource(listOf("lib"), JSONObject().put("timeline", true), api, pageSize, keep, Dispatchers.Unconfined)
 
     @Test
     fun pages_load_on_demand() = runBlocking {
@@ -111,6 +132,33 @@ class ViewsTest {
         s.waitAndApply(100)
         assertEquals(opensBefore + 1, api.opens.size)
         assertNotNull(s.get(450))
+        assertEquals("p450", s.get(450)?.id)
+    }
+
+    /** A page read at a newer version than the rows held: ops must not apply twice. */
+    @Test
+    fun page_read_at_newer_version_is_not_shifted_twice() = runBlocking {
+        val api = FakeApi(1000)
+        val s = source(api)
+        s.open()
+        s.ensure(450)
+        api.remove(0)
+        // Scrolling on reads page 4 at the new version, while 1..3 are at the old one.
+        s.ensure(650)
+        s.waitAndApply(100)
+        s.ensure(650)
+        for (pos in 400 until 999) assertEquals("position $pos", api.rows[pos], s.get(pos)?.id)
+    }
+
+    @Test
+    fun read_after_no_such_view_reopens_and_retries() = runBlocking {
+        val api = FakeApi(1000)
+        val s = source(api)
+        s.open()
+        api.forgetOnRead = true
+        val opens = api.opens.size
+        s.ensure(450)
+        assertEquals(opens + 1, api.opens.size)
         assertEquals("p450", s.get(450)?.id)
     }
 

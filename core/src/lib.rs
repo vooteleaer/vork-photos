@@ -7,6 +7,7 @@
 //! share this.
 
 pub mod pages;
+pub mod views;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -32,7 +33,7 @@ pub struct Photo {
 }
 
 impl Photo {
-    fn from_record(ns: &str, r: &RecordView) -> Photo {
+    pub(crate) fn from_record(ns: &str, r: &RecordView) -> Photo {
         Photo { ns: ns.into(), id: r.id.clone(), attrs: r.attrs.iter().cloned().collect(), blocks: r.blocks.clone() }
     }
 
@@ -205,7 +206,7 @@ pub fn albums_of(photos: &[Photo]) -> Vec<Album> {
     let mut by: BTreeMap<String, Album> = BTreeMap::new();
     for p in photos {
         for name in p.albums() {
-            let a = by.entry(name.to_lowercase()).or_insert_with(|| Album { name: name.clone(), cover: None, count: 0 });
+            let a = by.entry(name.to_lowercase()).or_insert_with(|| Album { name: name.clone(), cover: None, count: 0, variants: vec![name.clone()] });
             a.count += 1;
             if a.cover.is_none() || p.cover_of().iter().any(|c| c.eq_ignore_ascii_case(&name)) {
                 a.cover = Some((p.ns.clone(), p.id.clone()));
@@ -238,6 +239,8 @@ pub struct Album {
     /// The cover photo: (library, record ID).
     pub cover: Option<(String, String)>,
     pub count: usize,
+    /// The names it goes by in the library (differing in case): filter on all of them.
+    pub variants: Vec<String>,
 }
 
 /// A person: a contact (ADR-0024), with their profile photo's record ID
@@ -327,7 +330,7 @@ impl Library {
         Library { connector: Some(connector), ..Self::new() }
     }
 
-    fn client(&self) -> Result<Client, String> {
+    pub(crate) fn client(&self) -> Result<Client, String> {
         #[cfg(unix)]
         if let Some(connect) = &self.connector {
             let stream = connect()?;
@@ -336,7 +339,7 @@ impl Library {
         self.rt.block_on(Client::connect(&self.store)).map_err(|e| e.to_string())
     }
 
-    fn call(&self, c: &mut Client, req: Request) -> Result<Response, String> {
+    pub(crate) fn call(&self, c: &mut Client, req: Request) -> Result<Response, String> {
         match self.rt.block_on(c.call(req)).map_err(|e| e.to_string())? {
             Response::Error { message } => Err(message),
             r => Ok(r),

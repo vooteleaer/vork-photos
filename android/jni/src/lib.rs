@@ -15,6 +15,7 @@ use jni::objects::{GlobalRef, JByteArray, JClass, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 use libvork::AttrValue;
+use vork_photos_core::views::{Group, GroupOp, GroupSpec, GroupWait, Groups, Op, Page, Spec, Wait};
 use vork_photos_core::{Library, Person, Photo};
 use serde_json::{json, Value};
 
@@ -179,6 +180,182 @@ pub extern "system" fn Java_org_vork_photos_Core_photosEnd<'l>(_: JNIEnv<'l>, _:
 /// The photo lists pages are taken from, one per load.
 static PHOTO_PAGES: std::sync::Mutex<vork_photos_core::pages::Snapshots<Value>> =
     std::sync::Mutex::new(vork_photos_core::pages::Snapshots::new());
+
+fn page_json(p: &Page) -> Value {
+    json!({ "view": p.view, "version": p.version, "total": p.total, "start": p.start, "rows": p.rows.iter().map(photo_json).collect::<Vec<_>>() })
+}
+
+fn group_json(g: &Group) -> Value {
+    json!({ "value": g.value, "count": g.count, "first": photo_json(&g.first) })
+}
+
+fn groups_json(g: &Groups) -> Value {
+    json!({ "view": g.view, "version": g.version, "total": g.total, "start": g.start, "groups": g.groups.iter().map(group_json).collect::<Vec<_>>() })
+}
+
+/// A row view's spec as Kotlin gives it: `{"timeline":true}`, `{"album":["A","a"]}`, `{"person":"id"}` or `{"library":true}`.
+fn spec_of(v: &Value) -> Result<Spec, String> {
+    if v["timeline"].as_bool() == Some(true) {
+        Ok(Spec::Timeline)
+    } else if let Some(names) = v["album"].as_array() {
+        Ok(Spec::Album(names.iter().filter_map(|n| n.as_str().map(String::from)).collect()))
+    } else if let Some(id) = v["person"].as_str() {
+        Ok(Spec::Person(id.to_string()))
+    } else if v["library"].as_bool() == Some(true) {
+        Ok(Spec::Library)
+    } else {
+        Err("unknown view spec".into())
+    }
+}
+
+/// A group view's spec: only "days", "albums" and "people".
+fn group_spec_of(s: &str) -> Result<GroupSpec, String> {
+    match s {
+        "days" => Ok(GroupSpec::Days),
+        "albums" => Ok(GroupSpec::Albums),
+        "people" => Ok(GroupSpec::People),
+        _ => Err("unknown group spec".into()),
+    }
+}
+
+fn wait_json(w: Result<Wait, String>) -> Value {
+    match w {
+        Ok(Wait::Ops { version, total, ops }) => {
+            let ops: Vec<Value> = ops
+                .iter()
+                .map(|o| match o {
+                    Op::Insert { pos, photo } => json!({ "op": "insert", "pos": pos, "row": photo.as_ref().map(photo_json) }),
+                    Op::Remove { pos } => json!({ "op": "remove", "pos": pos, "row": null }),
+                    Op::Update { pos, photo } => json!({ "op": "update", "pos": pos, "row": photo.as_ref().map(photo_json) }),
+                })
+                .collect();
+            json!({ "version": version, "total": total, "ops": ops })
+        }
+        Ok(Wait::Reset(p)) => json!({ "reset": page_json(&p) }),
+        Err(e) => json!({ "error": e }),
+    }
+}
+
+fn group_wait_json(w: Result<GroupWait, String>) -> Value {
+    match w {
+        Ok(GroupWait::Ops { version, total, ops }) => {
+            let ops: Vec<Value> = ops
+                .iter()
+                .map(|o| match o {
+                    GroupOp::Upsert { pos, group } => json!({ "op": "upsert", "pos": pos, "group": group_json(group) }),
+                    GroupOp::Remove { pos } => json!({ "op": "remove", "pos": pos, "group": null }),
+                })
+                .collect();
+            json!({ "version": version, "total": total, "ops": ops })
+        }
+        Ok(GroupWait::Reset(g)) => json!({ "reset": groups_json(&g) }),
+        Err(e) => json!({ "error": e }),
+    }
+}
+
+/// Opens a row view (ADR-0041) on `libraries` and reads rows `pos .. pos + len`:
+/// `{view, version, total, start, rows}`, or `{"error"}`.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_viewOpen<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>, spec: JString<'l>, pos: jlong, len: jlong) -> jstring {
+    let libraries = list(&mut env, &libraries);
+    let spec = value(&mut env, &spec);
+    let r = match spec_of(&spec) {
+        Ok(s) => with(|l| l.view_open(&libraries, &s, pos.max(0) as u64, len.max(0) as u64)).map(|p| page_json(&p)),
+        Err(e) => Err(e),
+    };
+    out(&mut env, r.unwrap_or_else(|e| json!({ "error": e })).to_string())
+}
+
+/// Rows `pos .. pos + len` of row view `view`, as `viewOpen` answers.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_viewRead<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, view: jlong, pos: jlong, len: jlong) -> jstring {
+    let r = with(|l| l.view_read(view as u64, pos.max(0) as u64, len.max(0) as u64)).map(|p| page_json(&p));
+    out(&mut env, r.unwrap_or_else(|e| json!({ "error": e })).to_string())
+}
+
+/// Waits up to `timeout_ms` for row view `view` to pass `version`: `{version, total, ops}`, `{reset: page}` or `{"error"}`.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_viewWait<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, view: jlong, version: jlong, pos: jlong, len: jlong, timeout_ms: jlong) -> jstring {
+    let r = with(|l| l.view_wait(view as u64, version.max(0) as u64, pos.max(0) as u64, len.max(0) as u64, std::time::Duration::from_millis(timeout_ms.max(0) as u64)));
+    out(&mut env, wait_json(r).to_string())
+}
+
+/// Lets row view `view` go.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_viewClose<'l>(_: JNIEnv<'l>, _: JClass<'l>, view: jlong) {
+    with(|l| l.view_close(view as u64));
+}
+
+/// Opens a group view (`spec` "days", "albums" or "people") and reads groups `pos .. pos + len`: `{view, version, total, start, groups}`.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_groupOpen<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>, spec: JString<'l>, pos: jlong, len: jlong) -> jstring {
+    let libraries = list(&mut env, &libraries);
+    let spec = arg(&mut env, &spec);
+    let r = match group_spec_of(&spec) {
+        Ok(s) => with(|l| l.group_open(&libraries, &s, pos.max(0) as u64, len.max(0) as u64)).map(|g| groups_json(&g)),
+        Err(e) => Err(e),
+    };
+    out(&mut env, r.unwrap_or_else(|e| json!({ "error": e })).to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_groupRead<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, view: jlong, pos: jlong, len: jlong) -> jstring {
+    let r = with(|l| l.group_read(view as u64, pos.max(0) as u64, len.max(0) as u64)).map(|g| groups_json(&g));
+    out(&mut env, r.unwrap_or_else(|e| json!({ "error": e })).to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_groupWait<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, view: jlong, version: jlong, pos: jlong, len: jlong, timeout_ms: jlong) -> jstring {
+    let r = with(|l| l.group_wait(view as u64, version.max(0) as u64, pos.max(0) as u64, len.max(0) as u64, std::time::Duration::from_millis(timeout_ms.max(0) as u64)));
+    out(&mut env, group_wait_json(r).to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_groupClose<'l>(_: JNIEnv<'l>, _: JClass<'l>, view: jlong) {
+    with(|l| l.group_close(view as u64));
+}
+
+/// The albums of `libraries`, from the albums group view and the covers:
+/// `[{name, count, variants, cover: photo|null}]`, or `{"error"}`.
+#[no_mangle]
+pub extern "system" fn Java_org_vork_photos_Core_albums<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>) -> jstring {
+    let libraries = list(&mut env, &libraries);
+    let r = with(|l| -> Result<Value, String> {
+        let first = l.group_open(&libraries, &GroupSpec::Albums, 0, 500)?;
+        let view = first.view;
+        let mut all = first.groups;
+        let total = first.total as usize;
+        let mut err = None;
+        while all.len() < total {
+            match l.group_read(view, all.len() as u64, 500) {
+                Ok(g) if !g.groups.is_empty() => all.extend(g.groups),
+                Ok(_) => break,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        l.group_close(view);
+        if let Some(e) = err {
+            return Err(e);
+        }
+        let covers = l.covers(&libraries);
+        // The cover as a photo: from the covers, else a group's first.
+        let firsts: Vec<Photo> = all.iter().map(|g| g.first.clone()).collect();
+        let albums = vork_photos_core::views::merge_album_groups(all, &covers);
+        Ok(Value::Array(
+            albums
+                .iter()
+                .map(|a| {
+                    let cover = a.cover.as_ref().and_then(|(ns, id)| covers.iter().chain(firsts.iter()).find(|p| &p.ns == ns && &p.id == id));
+                    json!({ "name": a.name, "count": a.count, "variants": a.variants, "cover": cover.map(photo_json) })
+                })
+                .collect(),
+        ))
+    });
+    out(&mut env, r.unwrap_or_else(|e| json!({ "error": e })).to_string())
+}
 
 /// Block `cap` of a record in `ns` if at most `max` bytes, else null.
 #[no_mangle]

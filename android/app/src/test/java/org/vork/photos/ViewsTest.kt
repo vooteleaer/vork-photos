@@ -1,0 +1,130 @@
+package org.vork.photos
+
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+private fun photoJson(id: String) = JSONObject().put("ns", "lib").put("id", id).put("when", "2024-01-01T00:00:00")
+
+/** A row view in memory: photos "p0".."pN-1", counting the calls it gets. */
+private class FakeApi(n: Int) : ViewApi {
+    val rows = MutableList(n) { "p$it" }
+    var nextView = 1L
+    var version = 1L
+    val opens = ArrayList<Long>()
+    val reads = ArrayList<Long>()
+    /** Answers queued for the next waits. */
+    val waits = ArrayDeque<String>()
+
+    private fun page(view: Long, pos: Long, len: Long): String {
+        val a = JSONArray()
+        for (i in pos.toInt() until minOf(rows.size, (pos + len).toInt())) a.put(photoJson(rows[i]))
+        return JSONObject().put("view", view).put("version", version).put("total", rows.size).put("start", pos).put("rows", a).toString()
+    }
+
+    override fun viewOpen(libraries: String, spec: String, pos: Long, len: Long): String {
+        val v = nextView++
+        opens.add(v)
+        return page(v, pos, len)
+    }
+
+    override fun viewRead(view: Long, pos: Long, len: Long): String {
+        reads.add(pos)
+        return page(view, pos, len)
+    }
+
+    override fun viewWait(view: Long, version: Long, pos: Long, len: Long, timeoutMs: Long): String =
+        waits.removeFirstOrNull() ?: JSONObject().put("version", version).put("total", rows.size).put("ops", JSONArray()).toString()
+
+    override fun viewClose(view: Long) {}
+    override fun groupOpen(libraries: String, spec: String, pos: Long, len: Long) = error("unused")
+    override fun groupRead(view: Long, pos: Long, len: Long) = error("unused")
+    override fun groupWait(view: Long, version: Long, pos: Long, len: Long, timeoutMs: Long) = error("unused")
+    override fun groupClose(view: Long) {}
+}
+
+class ViewsTest {
+    private fun source(api: FakeApi, pageSize: Int = 200, keep: Int = 8) =
+        RowSource(listOf("lib"), JSONObject().put("timeline", true), api, pageSize, keep)
+
+    @Test
+    fun pages_load_on_demand() = runBlocking {
+        val api = FakeApi(1000)
+        val s = source(api)
+        s.open()
+        assertEquals(1000, s.total)
+        assertNull(s.get(450))
+        s.ensure(450)
+        assertEquals("p450", s.get(450)?.id)
+        // Page 2 and its neighbours, no further.
+        assertTrue(api.reads.toString(), api.reads.all { it in listOf(200L, 400L, 600L) })
+        assertTrue(api.reads.contains(400L))
+    }
+
+    @Test
+    fun keeps_at_most_keepPages_pages() = runBlocking {
+        val api = FakeApi(1000)
+        val s = source(api, pageSize = 10, keep = 8)
+        s.open()
+        for (pos in listOf(5, 905, 105, 805, 205, 705, 305, 605, 405, 505, 55, 855, 155, 755, 255, 655, 355, 555, 455, 955)) {
+            s.ensure(pos)
+            assertTrue(s.heldPages() <= 8)
+        }
+        assertEquals("p955", s.get(955)?.id)
+        assertNull(s.get(5))
+    }
+
+    @Test
+    fun applies_ops_and_keeps_window() = runBlocking {
+        val api = FakeApi(1000)
+        val s = source(api)
+        s.open()
+        s.ensure(450)
+        val before449 = s.get(449)!!.id
+        val ops = JSONArray()
+            .put(JSONObject().put("op", "insert").put("pos", 0).put("row", photoJson("X")))
+            .put(JSONObject().put("op", "remove").put("pos", 451))
+        // The daemon's rows change the same way (re-reads see them).
+        api.rows.add(0, "X")
+        api.rows.removeAt(451)
+        api.version = 2
+        api.waits.add(JSONObject().put("version", 2).put("total", 1000).put("ops", ops).toString())
+        s.waitAndApply(100)
+        assertEquals("X", s.get(0)?.id)
+        assertEquals(before449, s.get(450)?.id)
+        assertEquals(1000, s.total)
+    }
+
+    @Test
+    fun reopens_after_no_such_view() = runBlocking {
+        val api = FakeApi(1000)
+        val s = source(api)
+        s.open()
+        s.ensure(450)
+        api.waits.add("""{"error":"no such view"}""")
+        val opensBefore = api.opens.size
+        s.waitAndApply(100)
+        assertEquals(opensBefore + 1, api.opens.size)
+        assertNotNull(s.get(450))
+        assertEquals("p450", s.get(450)?.id)
+    }
+
+    @Test
+    fun layout_cells() {
+        val l = TimelineLayout(listOf("2024-08-02" to 3, "2024-08-01" to 2, "" to 1))
+        assertEquals(9, l.cells)
+        assertEquals(TimelineCell.Heading("2024-08-02"), l.at(0))
+        assertEquals(TimelineCell.Pic(0), l.at(1))
+        assertEquals(TimelineCell.Heading("2024-08-01"), l.at(4))
+        assertEquals(TimelineCell.Pic(3), l.at(5))
+        assertEquals(TimelineCell.Heading(""), l.at(7))
+        assertEquals(TimelineCell.Pic(5), l.at(8))
+        assertEquals(5, l.cellOf(3))
+        assertEquals("2024-08", l.monthAt(5))
+    }
+}

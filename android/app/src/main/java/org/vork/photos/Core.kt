@@ -27,6 +27,21 @@ object Core {
     external fun photosPage(id: Long, offset: Int, limit: Int): String
     /** Lets list [id] go. */
     external fun photosEnd(id: Long)
+    /** Opens a row view (ADR-0041): [spec] `{"timeline":true}`, `{"album":["A","a"]}`, `{"person":"id"}` or `{"library":true}`; `{view, version, total, start, rows}` or `{"error"}`. */
+    external fun viewOpen(libraries: String, spec: String, pos: Long, len: Long): String
+    /** Rows [pos] until [pos] + [len] of [view], as `viewOpen` answers. */
+    external fun viewRead(view: Long, pos: Long, len: Long): String
+    /** Waits for [view] to pass [version]: `{version, total, ops}`, `{reset: page}` or `{"error"}`. */
+    external fun viewWait(view: Long, version: Long, pos: Long, len: Long, timeoutMs: Long): String
+    external fun viewClose(view: Long)
+    /** Opens a group view: [spec] "days", "albums" or "people"; `{view, version, total, start, groups: [{value, count, first}]}`. */
+    external fun groupOpen(libraries: String, spec: String, pos: Long, len: Long): String
+    external fun groupRead(view: Long, pos: Long, len: Long): String
+    /** As `viewWait`, with `upsert`/`remove` ops. */
+    external fun groupWait(view: Long, version: Long, pos: Long, len: Long, timeoutMs: Long): String
+    external fun groupClose(view: Long)
+    /** The albums: `[{name, count, variants, cover}]`. */
+    external fun albums(libraries: String): String
     /** Block `cap` of a record in `ns` if at most `max` bytes, else null. */
     external fun read(ns: String, cap: String, max: Long): ByteArray?
     /** Bytes `offset..offset + len` of block `cap` of a record in `ns` (a video played as it comes), or null. */

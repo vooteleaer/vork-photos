@@ -72,12 +72,6 @@ data class Photo(
             )
         }
 
-        fun list(answer: String): Result<List<Photo>> = runCatching {
-            if (answer.trimStart().startsWith("{")) error(JSONObject(answer).optString("error"))
-            val a = JSONArray(answer)
-            (0 until a.length()).map { of(a.getJSONObject(it)) }
-        }
-
         /** The size a read-cap names (its last field). */
         fun size(cap: String): Long = cap.substringAfterLast(':').toLongOrNull() ?: Long.MAX_VALUE
     }
@@ -141,25 +135,25 @@ data class Person(val ns: String, val id: String, val name: String, val photo: S
 
 /**
  * An album: a name photos say they're in (one name in any case, in any
- * library, is one album). There while a photo is in it.
+ * library, is one album; [variants] are the cases its photos use). There
+ * while a photo is in it.
  */
-data class Album(val name: String, val cover: Photo? = null, val count: Int = 0, val libraries: Set<String> = emptySet()) {
-    /** The library it's in, if all its photos are in one. */
-    val library: String? get() = libraries.singleOrNull()
-
+data class Album(val name: String, val cover: Photo? = null, val count: Int = 0, val variants: List<String> = listOf(name)) {
     companion object {
-        /** The albums `photos` are in: each with its cover (the one that says so, else the newest) and count. */
-        fun of(photos: List<Photo>): List<Album> {
-            val by = LinkedHashMap<String, Album>()
-            for (p in photos) {
-                for (name in p.albums) {
-                    val key = name.lowercase()
-                    val a = by[key] ?: Album(name)
-                    val cover = if (a.cover == null || p.coverOf.any { it.equals(name, true) }) p else a.cover
-                    by[key] = a.copy(cover = cover, count = a.count + 1, libraries = a.libraries + p.ns)
-                }
-            }
-            return by.values.sortedBy { it.name.lowercase() }
+        /** `Core.albums`' answer, by name. */
+        fun list(answer: String): List<Album> {
+            if (answer.trimStart().startsWith("{")) throw ViewException(JSONObject(answer).optString("error"))
+            val a = JSONArray(answer)
+            return (0 until a.length()).map { a.getJSONObject(it) }.map { j ->
+                val v = j.optJSONArray("variants") ?: JSONArray()
+                val name = j.getString("name")
+                Album(
+                    name = name,
+                    cover = j.optJSONObject("cover")?.let { Photo.of(it) },
+                    count = j.optInt("count"),
+                    variants = (0 until v.length()).map { v.getString(it) }.ifEmpty { listOf(name) },
+                )
+            }.sortedBy { it.name.lowercase() }
         }
     }
 }
@@ -209,11 +203,11 @@ object Images {
     }
 
     /**
-     * `person`'s profile picture, `side` pixels square: cut from their
-     * profile photo around their face, else from the first photo `photos`
-     * has them in (around their face on it, if it says where), else null.
+     * `person`'s profile picture, `side` pixels square: their own picture,
+     * else cut from `first` (the newest photo they're in, from the people
+     * view) around their face on it, if it says where; else null.
      */
-    suspend fun face(person: Person, photos: List<Photo>, side: Int): Bitmap? {
+    suspend fun face(person: Person, first: Photo?, side: Int): Bitmap? {
         val key = "face:${person.ns}/${person.id}@$side"
         cache.get(key)?.let { return it }
         // Their own picture first (set on a phone): its middle.
@@ -223,13 +217,10 @@ object Images {
             cache.put(key, cut)
             return cut
         }
-        val profile = person.photo?.let { id -> photos.firstOrNull { it.ns == person.ns && it.id == id } }
-        val (photo, face) = when {
-            profile != null -> profile to (person.face ?: profile.people.firstOrNull { it.id == person.id }?.face)
-            else -> photos.firstOrNull { p -> p.people.any { it.id == person.id && it.face != null } }?.let { p -> p to p.people.first { it.id == person.id }.face }
-                ?: photos.firstOrNull { it.has(person) }?.let { it to null }
-                ?: return null
-        }
+        val photo = first ?: return null
+        val tagged = photo.people.firstOrNull { it.id == person.id }?.face
+        // Their profile photo's face, when the newest one is it.
+        val face = if (photo.ns == person.ns && photo.id == person.photo) person.face ?: tagged else tagged
         // A face is small on a photo of many: from the preview, not the thumbnail.
         val picture = best(photo, if (face != null) 1800 else side) ?: return null
         val cut = withContext(Dispatchers.Default) {

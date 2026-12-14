@@ -175,4 +175,19 @@ class ViewsTest {
         assertEquals(5, l.cellOf(3))
         assertEquals("2024-08", l.monthAt(5))
     }
+
+    @Test
+    fun released_source_never_opens_again() = runBlocking {
+        val api = FakeApi(10)
+        val s = source(api)
+        s.open()
+        s.ensure(0)
+        s.release()
+        api.waits.add("""{"error":"no such view"}""")
+        s.waitAndApply(10)
+        s.ensure(0)
+        assertEquals(1, api.opens.size)
+        assertTrue(s.closed)
+        assertNull(s.get(0))
+    }
 }

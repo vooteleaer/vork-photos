@@ -65,6 +65,8 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 
@@ -75,28 +77,49 @@ import org.json.JSONArray
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun Viewer(gallery: Gallery, photos: List<Photo>, start: Int, close: () -> Unit, openPerson: (Person) -> Unit = {}) {
+fun Viewer(gallery: Gallery, source: RowSource, start: Int, close: () -> Unit, openPerson: (Person) -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val pager = rememberPagerState(initialPage = start.coerceIn(0, (photos.size - 1).coerceAtLeast(0))) { photos.size }
+    val pager = rememberPagerState(initialPage = start.coerceIn(0, (source.total - 1).coerceAtLeast(0))) { source.total }
+    // The photo shown and its neighbours are read (the source keeps the pages around them).
+    LaunchedEffect(source) {
+        snapshotFlow { source.version to pager.currentPage }.collect { (_, page) ->
+            for (i in listOf(page, page + 1, page - 1)) {
+                if (i !in 0 until source.total || source.get(i) != null) continue
+                try {
+                    source.ensure(i)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    gallery.error = e.message ?: e.toString()
+                }
+                break
+            }
+        }
+    }
+    // Read here so the pages are drawn again when rows come or change.
+    val version = source.version
+    val photoAt = { i: Int -> if (version >= 0) source.get(i)?.let { gallery.look(it) } else null }
     var chrome by remember { mutableStateOf(true) }
     var zoomed by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf(false) }
     // People's faces outlined, with their names.
     var faces by remember { mutableStateOf(false) }
     // Favourites changed here show at once.
-    val current = { gallery.photos.firstOrNull { it.ns == photos[pager.currentPage].ns && it.id == photos[pager.currentPage].id } ?: photos[pager.currentPage] }
+    val current = { photoAt(pager.currentPage) }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        HorizontalPager(state = pager, userScrollEnabled = !zoomed, beyondViewportPageCount = 1, key = { "${photos[it].ns}/${photos[it].id}" }) { page ->
-            val shown = photos[page]
-            if (shown.isVideo) {
+        HorizontalPager(state = pager, userScrollEnabled = !zoomed, beyondViewportPageCount = 1) { page ->
+            val shown = photoAt(page)
+            if (shown == null) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            } else if (shown.isVideo) {
                 VideoPlayer(shown, active = page == pager.currentPage, chrome = chrome, tap = { chrome = !chrome })
             } else {
                 Zoomable(shown, active = page == pager.currentPage, faces = faces && chrome, tap = { chrome = !chrome }, zoomedChanged = { if (page == pager.currentPage) zoomed = it })
             }
         }
-        if (chrome && photos.isNotEmpty()) {
-            val p = current()
+        val p = current()
+        if (chrome && p != null) {
             Row(Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.4f)).statusBarsPadding(), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = close) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White) }
                 Column(Modifier.weight(1f)) {
@@ -119,8 +142,8 @@ fun Viewer(gallery: Gallery, photos: List<Photo>, start: Int, close: () -> Unit,
             }
         }
     }
-    if (info && photos.isNotEmpty()) {
-        val p = current()
+    val p = current()
+    if (info && p != null) {
         ModalBottomSheet(onDismissRequest = { info = false }) {
             Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 32.dp)) {
                 Text(p.title, style = MaterialTheme.typography.titleMedium)

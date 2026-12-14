@@ -47,7 +47,7 @@ import androidx.compose.ui.unit.dp
  */
 @Composable
 fun People(gallery: Gallery, open: (Person) -> Unit) {
-    val counts = gallery.photos.flatMap { p -> p.people.map { it.id } }.groupingBy { it }.eachCount()
+    val counts = gallery.counts
     // Those named first, then groups of faces found alike, each by how many photos.
     val people = gallery.people.sortedWith(compareBy<Person> { it.unnamed }.thenByDescending { counts[it.id] ?: 0 }.thenBy { it.name.lowercase() })
     Box(Modifier.fillMaxSize()) {
@@ -69,8 +69,9 @@ fun People(gallery: Gallery, open: (Person) -> Unit) {
 /** A person's face, round: cut from their profile photo, else their initial. */
 @Composable
 fun Avatar(gallery: Gallery, person: Person, modifier: Modifier = Modifier) {
-    val face by produceState<Bitmap?>(Images.cachedFace(person, 256), person, gallery.photos.size) {
-        value = Images.face(person, gallery.photos, 256)
+    val first = gallery.faces[person.id]
+    val face by produceState<Bitmap?>(Images.cachedFace(person, 256), person, first?.id) {
+        Images.face(person, first, 256)?.let { value = it }
     }
     Box(modifier.clip(CircleShape).background(MaterialTheme.colorScheme.secondaryContainer), contentAlignment = Alignment.Center) {
         val f = face

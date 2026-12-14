@@ -3,6 +3,8 @@ package org.vork.photos
 import android.content.Context
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -56,11 +58,15 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -72,9 +78,16 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -101,22 +114,51 @@ class MainActivity : ComponentActivity() {
 data class Lib(val name: String, val writable: Boolean)
 
 /**
- * What the app shows: the libraries it may use (each shown or not), their
- * pictures and albums, read library by library so each shows as soon as
- * it's read.
+ * What the app shows: the libraries it may use (each shown or not), and
+ * vorkd's live views of those shown (ADR-0041): the timeline's rows, its
+ * days, the people and albums, each library's count. Only the rows on
+ * screen are read; the views tell what changes.
+ *
+ * Threading: everything here is called on Main; blocking calls run on IO.
  */
 class Gallery(val context: Context) {
     var libraries by mutableStateOf<List<Lib>>(emptyList())
     val hidden = mutableStateListOf<String>().apply { addAll(prefs().getStringSet("hidden", emptySet())!!) }
-    var photos by mutableStateOf<List<Photo>>(emptyList())
-    val albums: List<Album> by derivedStateOf { Album.of(photos) }
+    /** Every photo shown, newest first. */
+    var timeline by mutableStateOf<RowSource?>(null)
+        private set
+    /** The timeline's days, newest first. */
+    var days by mutableStateOf<GroupSource?>(null)
+        private set
+    private var albumsView by mutableStateOf<GroupSource?>(null)
+    private var peopleView by mutableStateOf<GroupSource?>(null)
+    private var libraryViews by mutableStateOf<Map<String, RowSource>>(emptyMap())
+    var albums by mutableStateOf<List<Album>>(emptyList())
     /** The people (contacts) in the libraries shown. */
     var people by mutableStateOf<List<Person>>(emptyList())
-    /** "Reading libraries…": which, how many of how many; null when done. */
+    /** How many photos each person (by contact ID) is in. */
+    val counts: Map<String, Int> by derivedStateOf { peopleView?.groups.orEmpty().associate { it.value.removePrefix("person:") to it.count } }
+    /** The newest photo each person is in (it carries their face). */
+    val faces: Map<String, Photo> by derivedStateOf { peopleView?.groups.orEmpty().associate { it.value.removePrefix("person:") to it.first } }
+    /** How many photos each library shown holds. */
+    val libraryCounts: Map<String, Int> by derivedStateOf { libraryViews.mapValues { it.value.total } }
+    /** Bumped when the views are opened anew. */
+    var generation by mutableIntStateOf(0)
+        private set
+    /** "Reading libraries…"; null when done. */
     var reading by mutableStateOf<String?>(null)
     var progress by mutableStateOf(0f)
     var error by mutableStateOf("")
-    private var counts = ""
+
+    /** Changes made here, shown at once until the views bring them (or a minute passes). */
+    private class Changed(val photo: Photo, val until: Long)
+    private val changed = mutableStateMapOf<String, Changed>()
+    /** Photos deleted here, gone at once. */
+    private val gone = mutableStateMapOf<String, Boolean>()
+
+    /** Where views are let go: not cancelled with a screen. */
+    private val background = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val loading = Mutex()
 
     private fun prefs() = context.getSharedPreferences("gallery", Context.MODE_PRIVATE)
 
@@ -127,10 +169,64 @@ class Gallery(val context: Context) {
         prefs().edit().putStringSet("hidden", hidden.toSet()).apply()
     }
 
-    /** How many photos cross from the native side at a time. */
-    private val PHOTO_PAGE = 2000
+    private fun key(p: Photo) = "${p.ns}/${p.id}"
 
-    suspend fun load() {
+    /** `p` as changed here; null if deleted here. */
+    fun look(p: Photo): Photo? {
+        val k = key(p)
+        if (gone.containsKey(k)) return null
+        val c = changed[k]
+        return if (c != null && SystemClock.elapsedRealtime() < c.until) c.photo else p
+    }
+
+    /** Changes a photo here at once, as the core was asked to. */
+    fun update(photos: List<Photo>) {
+        val until = SystemClock.elapsedRealtime() + 60_000
+        for (p in photos) changed[key(p)] = Changed(p, until)
+    }
+
+    /** Takes deleted photos out at once. */
+    fun remove(photos: List<Photo>) {
+        for (p in photos) gone[key(p)] = true
+    }
+
+    /** A row view of the libraries shown ([Spec]), for an album's or a person's screen: [release] it when it leaves. */
+    fun rows(spec: JSONObject): RowSource = RowSource(shown, spec)
+
+    /** Lets a view go, off Main. */
+    fun release(source: RowSource) {
+        background.launch { runCatching { source.release() } }
+    }
+
+    private fun release(source: GroupSource) {
+        background.launch { runCatching { source.release() } }
+    }
+
+    /** The libraries shown that hold photos of `album`. */
+    suspend fun librariesOf(album: Album): Set<String> {
+        val spec = Spec.album(album.variants).toString()
+        return shown.filter { ns ->
+            core {
+                val j = JSONObject(Core.viewOpen(JSONArray(listOf(ns)).toString(), spec, 0, 0))
+                if (j.has("error")) throw ViewException(j.optString("error"))
+                Core.viewClose(j.getLong("view"))
+                j.getInt("total")
+            } > 0
+        }.toSet()
+    }
+
+    suspend fun refreshAlbums() {
+        albums = Album.list(core { Core.albums(JSONArray(shown).toString()) })
+    }
+
+    suspend fun refreshPeople() {
+        people = Person.list(core { Core.people(JSONArray(shown).toString()) })
+    }
+
+    /** Reads the libraries and opens the views of those shown anew. */
+    suspend fun load() = loading.withLock { loadNow() }
+
+    private suspend fun loadNow() {
         val answer = core { Core.libraries() }
         if (answer.trimStart().startsWith("{")) {
             error = JSONObject(answer).optString("error")
@@ -142,59 +238,116 @@ class Gallery(val context: Context) {
         Backup.choose(context, libraries.filter { it.writable }.map { it.name })
         Backup.start(context)
         val names = shown
-        val all = ArrayList<Photo>()
-        names.forEachIndexed { i, ns ->
-            reading = "Reading libraries… $ns (${i + 1} of ${names.size})"
-            progress = i.toFloat() / names.size
-            // In pages: a library of 30 000 photos as one string ran a tablet out of memory.
-            runCatching {
-                val begun = JSONObject(core { Core.photosBegin(JSONArray(listOf(ns)).toString()) })
-                if (begun.has("error")) error(begun.optString("error"))
-                val id = begun.getLong("id")
-                val count = begun.getInt("count")
-                try {
-                    var offset = 0
-                    while (offset < count) {
-                        all.addAll(Photo.list(core { Core.photosPage(id, offset, PHOTO_PAGE) }).getOrThrow())
-                        offset += PHOTO_PAGE
-                    }
-                } finally {
-                    core { Core.photosEnd(id) }
+        val old = Old(timeline, days, albumsView, peopleView, libraryViews.values.toList())
+        changed.clear()
+        gone.clear()
+        reading = "Reading libraries…"
+        progress = 0f
+        // Opened here, not yet shown: let go if the load ends early.
+        val fresh = ArrayList<Any>()
+        try {
+            // The first screen: the days and the timeline's first page.
+            val t = RowSource(names, Spec.timeline()).also { fresh += it }
+            val d = GroupSource(names, "days").also { fresh += it }
+            if (names.isNotEmpty()) {
+                d.open()
+                t.open()
+                t.ensure(0)
+            }
+            timeline = t
+            days = d
+            fresh.clear()
+            old.timeline?.let { release(it) }
+            old.days?.let { release(it) }
+            progress = 0.4f
+            val p = GroupSource(names, "people").also { fresh += it }
+            if (names.isNotEmpty()) p.open()
+            people = if (names.isEmpty()) emptyList() else Person.list(core { Core.people(JSONArray(names).toString()) })
+            peopleView = p
+            fresh.clear()
+            old.people?.let { release(it) }
+            progress = 0.6f
+            val al = GroupSource(names, "albums").also { fresh += it }
+            if (names.isNotEmpty()) al.open()
+            albums = if (names.isEmpty()) emptyList() else Album.list(core { Core.albums(JSONArray(names).toString()) })
+            albumsView = al
+            fresh.clear()
+            old.albums?.let { release(it) }
+            progress = 0.8f
+            val counts = names.associateWith { RowSource(listOf(it), Spec.library()).also { s -> fresh += s } }
+            for (s in counts.values) s.open()
+            libraryViews = counts
+            fresh.clear()
+            old.counts.forEach { release(it) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: e.toString()
+        } finally {
+            for (f in fresh) when (f) {
+                is RowSource -> release(f)
+                is GroupSource -> release(f)
+            }
+            reading = null
+            generation += 1
+        }
+    }
+
+    private class Old(val timeline: RowSource?, val days: GroupSource?, val albums: GroupSource?, val people: GroupSource?, val counts: List<RowSource>)
+
+    /** Waits on [s] while it's open, applying what it says (none if it never opened). */
+    suspend fun follow(s: RowSource) = keep({ s.closed || s.version == 0 }) { s.waitAndApply(60_000) }
+
+    /** Follows every view the gallery holds, until cancelled (a new [generation], or the app leaves the screen). */
+    suspend fun followAll() = coroutineScope {
+        timeline?.let { s -> launch { follow(s) } }
+        days?.let { g -> launch { keep({ g.closed || g.version == 0 }) { g.waitAndApply(60_000) } } }
+        albumsView?.let { g ->
+            launch {
+                keep({ g.closed || g.version == 0 }) {
+                    val v = g.version
+                    g.waitAndApply(60_000)
+                    if (g.version != v && !g.closed) refreshAlbums()
                 }
-            }.onSuccess {
-                all.sortWith(compareByDescending<Photo> { it.whenTaken }.thenBy { it.id })
-                photos = all.toList()
-            }.onFailure { error = it.message ?: "" }
+            }
         }
-        if (names.isEmpty()) photos = emptyList()
-        people = Person.list(core { Core.people(JSONArray(names).toString()) })
-        counts = core { Core.changeCounts(JSONArray(names).toString()) }
-        reading = null
-    }
-
-    /**
-     * What to wait on (`{library: count}`): the libraries shown, with their
-     * counts in `known` (the last wait's), a newly shown one's from its read.
-     */
-    fun watching(known: JSONObject): String {
-        val read = JSONObject(counts.ifEmpty { "{}" })
-        val w = JSONObject()
-        for (ns in shown) {
-            if (known.has(ns)) w.put(ns, known.getLong(ns)) else if (read.has(ns)) w.put(ns, read.getLong(ns))
+        peopleView?.let { g ->
+            launch {
+                keep({ g.closed || g.version == 0 }) {
+                    val v = g.version
+                    g.waitAndApply(60_000)
+                    if (g.version != v && !g.closed) refreshPeople()
+                }
+            }
         }
-        return w.toString()
+        libraryViews.values.forEach { s -> launch { follow(s) } }
     }
 
-    /** Changes a photo here at once, as the core was asked to. */
-    fun update(changed: List<Photo>) {
-        val byId = changed.associateBy { it.ns to it.id }
-        photos = photos.map { byId[it.ns to it.id] ?: it }
+    /** Runs [step] again and again until [done]; errors show, and it tries again a little later. */
+    private suspend fun keep(done: () -> Boolean, step: suspend () -> Unit) {
+        while (!done()) {
+            try {
+                step()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (done()) return
+                error = e.message ?: e.toString()
+                delay(5_000)
+            }
+        }
     }
+}
 
-    /** Takes deleted photos out at once. */
-    fun remove(gone: List<Photo>) {
-        val ids = gone.map { it.ns to it.id }.toSet()
-        photos = photos.filter { (it.ns to it.id) !in ids }
+/** The time from the process's start to the first photo drawn, logged once (the 2 s goal of ADR-0041). */
+object Startup {
+    private var logged = false
+
+    fun firstRows() {
+        if (logged) return
+        logged = true
+        val ms = SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()
+        Log.i("vork-photos", "vork-photos: first rows in $ms ms")
     }
 }
 
@@ -207,7 +360,8 @@ fun App() {
     val scope = rememberCoroutineScope()
     val gallery = remember { Gallery(context) }
     var tab by remember { mutableStateOf(Tab.Photos) }
-    var viewing by remember { mutableStateOf<Pair<List<Photo>, Int>?>(null) }
+    // The photos the viewer pages over, and the one tapped.
+    var viewing by remember { mutableStateOf<Pair<RowSource, Int>?>(null) }
     var album by remember { mutableStateOf<Album?>(null) }
     var person by remember { mutableStateOf<Person?>(null) }
     var naming by remember { mutableStateOf(false) }
@@ -224,7 +378,8 @@ fun App() {
         }
     }
 
-    LaunchedEffect(reloads, Backup.backedUp, gallery.hidden.size) { gallery.load() }
+    // New photos (the backup's too) come through the views: a reload only when the libraries shown change.
+    LaunchedEffect(reloads, gallery.hidden.size) { gallery.load() }
     // What's backed up leaves the phone (if the user wants), without asking: media management.
     val remove = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
         // The next ones, if there were more than one request takes.
@@ -233,34 +388,57 @@ fun App() {
     LaunchedEffect(Backup.backedUp, Backup.removals) {
         withContext(Dispatchers.IO) { Backup.removeRequest(context) }?.let { remove.launch(IntentSenderRequest.Builder(it).build()) }
     }
-    // Changes from elsewhere (another device, the backup): read again the
-    // moment vorkd says a shown library changed, while the app is on screen.
+    // Changes from elsewhere (another device, the backup): each view waits
+    // on vorkd and applies what it says, while the app is on screen.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(Unit) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var known = JSONObject()
-            while (true) {
-                val answer = JSONObject(core { Core.waitChange(gallery.watching(known), 60_000) })
-                known = answer.optJSONObject("known") ?: JSONObject()
-                if (answer.optBoolean("changed") && VorkStorage.problem == null) {
-                    // A read under way may have passed the change already: after it, again.
-                    snapshotFlow { gallery.reading }.first { it == null }
-                    gallery.load()
-                }
-            }
+            snapshotFlow { gallery.generation }.collectLatest { gallery.followAll() }
         }
     }
 
-    viewing?.let { (list, start) ->
+    // The album as the views say now (its count and cases change as photos move).
+    val current = album?.let { a -> gallery.albums.find { it.name.equals(a.name, true) } ?: a }
+    // An album's or a person's photos: a view of their own, let go when the screen leaves.
+    val sub = remember(current?.variants, person?.id, gallery.generation) {
+        when {
+            current != null -> gallery.rows(Spec.album(current.variants))
+            person != null -> gallery.rows(Spec.person(person!!.id))
+            else -> null
+        }
+    }
+    DisposableEffect(sub) { onDispose { sub?.let { gallery.release(it) } } }
+    LaunchedEffect(sub) {
+        val s = sub ?: return@LaunchedEffect
+        try {
+            s.open()
+            s.ensure(0)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            gallery.error = e.message ?: e.toString()
+        }
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { gallery.follow(s) }
+    }
+    // The viewer's photos went with a reload: back to the grid.
+    LaunchedEffect(viewing, gallery.timeline, sub) {
+        val v = viewing?.first ?: return@LaunchedEffect
+        if (v !== gallery.timeline && v !== sub) viewing = null
+    }
+
+    viewing?.let { (source, start) ->
         BackHandler { viewing = null }
-        Viewer(gallery, list, start, close = { viewing = null }, openPerson = { p -> viewing = null; album = null; person = p; tab = Tab.People })
+        Viewer(gallery, source, start, close = { viewing = null }, openPerson = { p -> viewing = null; album = null; person = p; tab = Tab.People })
         return
     }
 
-    // The album as the photos say now (its count and libraries change as they move).
-    val current = album?.let { a -> gallery.albums.find { it.name.equals(a.name, true) } ?: a }
+    // The libraries the album's photos are in (asked when it opens or changes).
+    val albumLibraries by produceState<Set<String>?>(null, current?.name, current?.count, gallery.generation) {
+        value = null
+        value = current?.let { runCatching { gallery.librariesOf(it) }.getOrNull() }
+    }
     var moving by remember { mutableStateOf(false) }
-    if (moving && current != null) AlbumLibrary(gallery, current, onDismiss = { moving = false }) { to ->
+    if (moving && current != null) AlbumLibrary(gallery, current, albumLibraries.orEmpty(), onDismiss = { moving = false }) { to ->
         moving = false
         scope.launch {
             val e = core { Core.moveAlbum(JSONArray(gallery.libraries.map { it.name }).toString(), current.name, to) }
@@ -274,7 +452,7 @@ fun App() {
     if (naming && who != null) NamePerson(gallery, who, onDismiss = { naming = false }) { now ->
         naming = false
         person = now
-        scope.launch { gallery.load() }
+        scope.launch { runCatching { gallery.refreshPeople() } }
     }
 
     ModalNavigationDrawer(drawerState = drawer, drawerContent = {
@@ -294,7 +472,7 @@ fun App() {
                         }
                     },
                     actions = {
-                        current?.let { a -> TextButton(onClick = { moving = true }) { Text(a.library ?: "Libraries…") } }
+                        current?.let { TextButton(onClick = { moving = true }) { Text(albumLibraries?.singleOrNull() ?: "Libraries…") } }
                         if (person != null) IconButton(onClick = { naming = true }) { Icon(Icons.Filled.Edit, "Name") }
                         IconButton(onClick = { reloads++ }) { Icon(Icons.Filled.Refresh, "Read again") }
                     },
@@ -320,18 +498,17 @@ fun App() {
                 }
                 if (gallery.error.isNotEmpty()) Text(gallery.error, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp))
                 when {
-                    album != null -> {
-                        val a = album!!
-                        val list = gallery.photos.filter { it.inAlbum(a.name) }
-                        Timeline(gallery, list, open = { i -> viewing = list to i })
-                    }
-                    person != null -> {
-                        val who = person!!
-                        val list = gallery.photos.filter { it.has(who) }
-                        Timeline(gallery, list, open = { i -> viewing = list to i })
-                    }
+                    album != null || person != null -> sub?.let { s -> Timeline(gallery, s, null, open = { i -> viewing = s to i }) }
                     tab == Tab.People -> People(gallery, open = { person = it })
-                    tab == Tab.Photos -> Timeline(gallery, gallery.photos, open = { i -> viewing = gallery.photos to i })
+                    tab == Tab.Photos -> gallery.timeline?.let { t ->
+                        val days = gallery.days?.groups.orEmpty()
+                        // Photos with no date are last in the timeline, and in no day.
+                        val layout = remember(days, t.total) {
+                            val dated = days.sumOf { it.count }
+                            TimelineLayout(days.map { it.value to it.count } + if (t.total > dated) listOf("" to t.total - dated) else emptyList())
+                        }
+                        Timeline(gallery, t, layout, open = { i -> viewing = t to i })
+                    }
                     tab == Tab.Albums -> Albums(gallery, open = { album = it })
                     tab == Tab.Backup -> BackupScreen(gallery)
                 }
@@ -377,7 +554,7 @@ fun Drawer(gallery: Gallery, letIn: () -> Unit) {
             Text("Libraries", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 4.dp))
         }
         items(gallery.libraries, key = { it.name }) { l ->
-            val count = gallery.photos.count { it.ns == l.name }
+            val count = gallery.libraryCounts[l.name] ?: 0
             Row(Modifier.fillMaxWidth().clickable { gallery.toggle(l.name) }.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = l.name !in gallery.hidden, onCheckedChange = { gallery.toggle(l.name) })
                 Column {

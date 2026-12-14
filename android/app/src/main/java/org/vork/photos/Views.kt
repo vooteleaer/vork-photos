@@ -33,6 +33,15 @@ object CoreViewApi : ViewApi {
     override fun groupClose(view: Long) = Core.groupClose(view)
 }
 
+/** The row views the app opens (ADR-0041), as `viewOpen` takes them. */
+object Spec {
+    fun timeline(): JSONObject = JSONObject().put("timeline", true)
+    fun album(variants: List<String>): JSONObject = JSONObject().put("album", JSONArray(variants))
+    fun person(id: String): JSONObject = JSONObject().put("person", id)
+    /** For a count only: opened with a window of length 0. */
+    fun library(): JSONObject = JSONObject().put("library", true)
+}
+
 /** Raised for an `{"error"}` answer. */
 class ViewException(message: String) : Exception(message)
 
@@ -75,6 +84,10 @@ class RowSource(
     private var view = -1L
     private var viewVersion = 0L
     private val rows = TreeMap<Int, Photo>()
+
+    /** Let go ([release]): it never opens again, and its waits end. */
+    var closed = false
+        private set
     /** The pages asked for, the least recent first. */
     private val recent = LinkedHashSet<Int>()
     private var lastPage = 0
@@ -98,6 +111,7 @@ class RowSource(
 
     /** Opens the view anew: no rows held, its version and total. */
     private suspend fun reopen() {
+        if (closed) throw ViewException("closed")
         val libs = libs
         val spec = spec.toString()
         val j = parse(withContext(io) { api.viewOpen(libs, spec, 0, 0) })
@@ -163,6 +177,7 @@ class RowSource(
     /** Reads the pages in [pages] that aren't held (again, if the view moved on meanwhile). */
     private suspend fun fill(pages: List<Int>) {
         repeat(6) {
+            if (closed) return
             val missing = pages.filter { valid(it) && !complete(it) }
             if (missing.isEmpty()) return
             for (p in missing) if (valid(p) && !complete(p)) loadPage(p)
@@ -171,6 +186,7 @@ class RowSource(
 
     /** Makes the page of [pos] and its neighbours held, and lets the least recent pages go. */
     suspend fun ensure(pos: Int) {
+        if (closed) return
         if (view < 0) open()
         val centre = (pos.coerceAtLeast(0)) / pageSize
         lastPage = centre
@@ -225,19 +241,21 @@ class RowSource(
 
     /** One wait on the view for the window around the last [ensure]d position, and what it says applied. */
     suspend fun waitAndApply(timeoutMs: Long) {
-        if (view < 0) return
+        if (view < 0 || closed) return
         val pos = maxOf(0, lastPage - 1) * pageSize
         val v = view
         val sent = viewVersion
         val answer = try {
             parse(withContext(io) { api.viewWait(v, sent, pos.toLong(), (3 * pageSize).toLong(), timeoutMs) })
         } catch (e: ViewException) {
+            if (closed) return
             if (!isGone(e)) throw e
             reopen()
             fill(recent.toList())
             bump()
             return
         }
+        if (closed) return
         val reset = answer.optJSONObject("reset")
         if (reset != null) {
             rows.clear()
@@ -265,10 +283,21 @@ class RowSource(
     }
 
     fun close() {
+        closed = true
         if (view >= 0) api.viewClose(view)
         view = -1
         rows.clear()
         recent.clear()
+    }
+
+    /** As [close], from Main: the state at once, the blocking call on [io]. */
+    suspend fun release() {
+        closed = true
+        val v = view
+        view = -1
+        rows.clear()
+        recent.clear()
+        if (v >= 0) withContext(io) { api.viewClose(v) }
     }
 }
 
@@ -300,6 +329,10 @@ class GroupSource(
     private var viewVersion = 0L
     private val libs get() = JSONArray(libraries).toString()
 
+    /** Let go ([release]): it never opens again, and its waits end. */
+    var closed = false
+        private set
+
     private fun take(j: JSONObject, into: MutableList<PhotoGroup>) {
         val a = j.getJSONArray("groups")
         for (i in 0 until a.length()) into.add(PhotoGroup.of(a.getJSONObject(i)))
@@ -307,6 +340,7 @@ class GroupSource(
 
     /** Opens the view and reads all its groups, all of one version. */
     private suspend fun openAndRead() {
+        if (closed) throw ViewException("closed")
         val libs = libs
         var first = parse(withContext(io) { api.groupOpen(libs, spec, 0, 500) })
         repeat(6) {
@@ -353,16 +387,18 @@ class GroupSource(
     }
 
     suspend fun waitAndApply(timeoutMs: Long) {
-        if (view < 0) return
+        if (view < 0 || closed) return
         val v = view
         val sent = viewVersion
         val answer = try {
             parse(withContext(io) { api.groupWait(v, sent, 0, 500, timeoutMs) })
         } catch (e: ViewException) {
+            if (closed) return
             if (!isGone(e)) throw e
             open()
             return
         }
+        if (closed) return
         val reset = answer.optJSONObject("reset")
         if (reset != null) {
             // A reset is a whole window of one version; take it, then the rest if there is more.
@@ -396,8 +432,17 @@ class GroupSource(
     }
 
     fun close() {
+        closed = true
         if (view >= 0) api.groupClose(view)
         view = -1
+    }
+
+    /** As [close], from Main: the blocking call on [io]. */
+    suspend fun release() {
+        closed = true
+        val v = view
+        view = -1
+        if (v >= 0) withContext(io) { api.groupClose(v) }
     }
 }
 

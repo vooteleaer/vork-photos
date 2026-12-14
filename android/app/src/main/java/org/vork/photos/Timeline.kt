@@ -47,6 +47,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,18 +69,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import java.io.File
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-
-/** A row of the timeline: a day's heading, or a picture. */
-private sealed interface Cell {
-    data class Day(val day: String) : Cell
-    data class Pic(val index: Int) : Cell
-}
 
 private val dayFormat = DateTimeFormatter.ofPattern("EEE, d MMM yyyy", Locale.getDefault())
 private val monthFormat = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault())
@@ -85,37 +84,51 @@ fun dayLabel(day: String): String = runCatching { LocalDate.parse(day).format(da
 fun monthLabel(day: String): String = runCatching { LocalDate.parse(day).format(monthFormat) }.getOrDefault(day.take(7))
 
 /**
- * Every picture by the day it was taken, newest first (Immich's timeline):
- * four to a row, a heading per day, a handle on the right to scroll by
- * month. Tap opens one; a long press selects, for marking favourite,
- * filing in an album, sharing or deleting.
+ * Pictures by the day they were taken, newest first (Immich's timeline):
+ * four to a row, a heading per day ([layout]; none, an album's or a
+ * person's grid), a handle on the right to scroll by month. Only the rows
+ * on screen are read from [source]. Tap opens one; a long press selects,
+ * for marking favourite, filing in an album, sharing or deleting.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun Timeline(gallery: Gallery, photos: List<Photo>, open: (Int) -> Unit) {
+fun Timeline(gallery: Gallery, source: RowSource, layout: TimelineLayout?, open: (Int) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val cells = remember(photos) {
-        val out = ArrayList<Cell>()
-        var day: String? = null
-        photos.forEachIndexed { i, p ->
-            if (p.day != day) {
-                day = p.day
-                out += Cell.Day(p.day)
-            }
-            out += Cell.Pic(i)
-        }
-        out
-    }
-    val selected = remember { mutableStateListOf<Int>() }
+    val cells = layout?.cells ?: source.total
+    val cellAt = { i: Int -> layout?.at(i) ?: TimelineCell.Pic(i) }
+    // Selected photos by "ns/id", as they were when chosen.
+    val selected = remember(source) { mutableStateMapOf<String, Photo>() }
     var filing by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     val grid = rememberLazyGridState()
-    if (photos.isEmpty() && gallery.reading == null) {
+    // The rows the grid shows are read; again when the view or the layout changes.
+    LaunchedEffect(source, layout) {
+        snapshotFlow { source.version to grid.layoutInfo.visibleItemsInfo.map { it.index } }.collect { (version, visible) ->
+            if (version == 0) return@collect
+            val n = layout?.cells ?: source.total
+            val rows = visible.filter { it < n }.mapNotNull { (cellAt(it) as? TimelineCell.Pic)?.row }.filter { it < source.total }
+            for (r in listOfNotNull(rows.minOrNull(), rows.maxOrNull()).distinct()) {
+                if (source.get(r) != null) continue
+                try {
+                    source.ensure(r)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    gallery.error = e.message ?: e.toString()
+                }
+            }
+        }
+    }
+    if (source.version > 0 && source.total == 0 && gallery.reading == null) {
         Box(Modifier.fillMaxSize().padding(24.dp)) {
             Text("No photos in the libraries shown. Back up this phone's pictures (Backup), or show other libraries (☰).", style = MaterialTheme.typography.bodyMedium)
         }
         return
+    }
+    val toggle = { p: Photo ->
+        val k = "${p.ns}/${p.id}"
+        if (selected.containsKey(k)) selected.remove(k) else selected[k] = p
     }
     Column {
         AnimatedVisibility(selected.isNotEmpty()) {
@@ -123,8 +136,8 @@ fun Timeline(gallery: Gallery, photos: List<Photo>, open: (Int) -> Unit) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = { selected.clear() }) { Icon(Icons.Filled.Close, "Clear") }
                     Text("${selected.size} selected", Modifier.weight(1f))
-                    val chosen = { selected.map { photos[it] } }
-                    val allFavorite = selected.all { photos.getOrNull(it)?.favorite == true }
+                    val chosen = { selected.values.map { gallery.look(it) ?: it } }
+                    val allFavorite = chosen().all { it.favorite }
                     IconButton(onClick = {
                         val list = chosen()
                         scope.launch {
@@ -139,33 +152,41 @@ fun Timeline(gallery: Gallery, photos: List<Photo>, open: (Int) -> Unit) {
             }
         }
         Box(Modifier.fillMaxSize()) {
+            // Read here so the cells are drawn again when rows come or change.
+            val version = source.version
             LazyVerticalGrid(columns = GridCells.Fixed(4), state = grid, modifier = Modifier.fillMaxSize()) {
-                items(cells.size, key = { i -> cells[i].let { c -> if (c is Cell.Pic) photos[c.index].let { "${it.ns}/${it.id}" } else "d:${(c as Cell.Day).day}:$i" } }, span = { i -> GridItemSpan(if (cells[i] is Cell.Day) maxLineSpan else 1) }) { i ->
-                    when (val c = cells[i]) {
-                        is Cell.Day -> Text(dayLabel(c.day), style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(start = 12.dp, top = 16.dp, bottom = 6.dp))
-                        is Cell.Pic -> {
-                            val p = photos[c.index]
-                            val isSelected = c.index in selected
-                            Box(
-                                Modifier.aspectRatio(1f).padding(1.dp).combinedClickable(
-                                    onClick = {
-                                        if (selected.isEmpty()) open(c.index) else if (isSelected) selected.remove(c.index) else selected.add(c.index)
-                                    },
-                                    onLongClick = { if (isSelected) selected.remove(c.index) else selected.add(c.index) },
-                                ),
-                            ) {
-                                Thumb(p, Modifier.fillMaxSize().padding(if (isSelected) 8.dp else 0.dp).clip(RoundedCornerShape(if (isSelected) 8.dp else 0.dp)))
-                                if (p.favorite) Icon(Icons.Filled.Star, null, tint = Color.White, modifier = Modifier.align(Alignment.BottomStart).padding(4.dp).size(14.dp))
-                                if (isSelected) Icon(Icons.Filled.CheckCircle, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.align(Alignment.TopStart).padding(2.dp).size(20.dp))
+                items(cells, key = { it }, span = { i -> GridItemSpan(if (cellAt(i) is TimelineCell.Heading) maxLineSpan else 1) }) { i ->
+                    when (val c = cellAt(i)) {
+                        is TimelineCell.Heading -> Text(dayLabel(c.day), style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(start = 12.dp, top = 16.dp, bottom = 6.dp))
+                        is TimelineCell.Pic -> {
+                            val p = if (version >= 0) source.get(c.row)?.let { gallery.look(it) } else null
+                            if (p == null) {
+                                Box(Modifier.aspectRatio(1f).padding(1.dp).background(MaterialTheme.colorScheme.surfaceVariant))
+                            } else {
+                                SideEffect { Startup.firstRows() }
+                                val isSelected = selected.containsKey("${p.ns}/${p.id}")
+                                Box(
+                                    Modifier.aspectRatio(1f).padding(1.dp).combinedClickable(
+                                        onClick = { if (selected.isEmpty()) open(c.row) else toggle(p) },
+                                        onLongClick = { toggle(p) },
+                                    ),
+                                ) {
+                                    Thumb(p, Modifier.fillMaxSize().padding(if (isSelected) 8.dp else 0.dp).clip(RoundedCornerShape(if (isSelected) 8.dp else 0.dp)))
+                                    if (p.favorite) Icon(Icons.Filled.Star, null, tint = Color.White, modifier = Modifier.align(Alignment.BottomStart).padding(4.dp).size(14.dp))
+                                    if (isSelected) Icon(Icons.Filled.CheckCircle, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.align(Alignment.TopStart).padding(2.dp).size(20.dp))
+                                }
                             }
                         }
                     }
                 }
             }
-            Scrubber(grid, cells.size, label = { i ->
-                var j = i.coerceIn(0, cells.size - 1)
-                while (j > 0 && cells[j] !is Cell.Pic) j--
-                (cells.getOrNull(j) as? Cell.Pic)?.let { monthLabel(photos[it.index].day) } ?: ""
+            Scrubber(grid, cells, label = { i ->
+                val at = i.coerceIn(0, cells - 1)
+                if (layout != null) {
+                    layout.monthAt(at).let { m -> if (m.isEmpty()) "No date" else monthLabel("$m-01") }
+                } else {
+                    source.get(at)?.let { monthLabel(it.day) } ?: ""
+                }
             })
         }
     }
@@ -178,7 +199,7 @@ fun Timeline(gallery: Gallery, photos: List<Photo>, open: (Int) -> Unit) {
             confirmButton = {
                 TextButton(onClick = {
                     deleting = false
-                    val list = selected.map { photos[it] }
+                    val list = selected.values.toList()
                     scope.launch {
                         val err = core { Core.deletePhotos(JSONArray(list.map { it.ref() }).toString()) }
                         selected.clear()
@@ -191,12 +212,14 @@ fun Timeline(gallery: Gallery, photos: List<Photo>, open: (Int) -> Unit) {
     }
     if (filing) AlbumPicker(gallery, onDismiss = { filing = false }) { albums ->
         filing = false
-        val list = selected.map { photos[it] }
+        val list = selected.values.map { gallery.look(it) ?: it }
         scope.launch {
             val refs = JSONArray(list.map { it.ref() }).toString()
             val errs = albums.map { a -> core { Core.fileInAlbum(refs, a.name, true) } }.filter { it.isNotEmpty() }.toMutableList()
             // An album in one library takes its new photos there (the first such, if several).
-            val to = albums.firstNotNullOfOrNull { a -> gallery.albums.find { it.name.equals(a.name, true) }?.library }
+            val to = if (errs.isNotEmpty()) null else albums.firstNotNullOfOrNull { a ->
+                gallery.albums.find { it.name.equals(a.name, true) }?.let { runCatching { gallery.librariesOf(it) }.getOrNull()?.singleOrNull() }
+            }
             val away = if (errs.isEmpty() && to != null) list.filter { it.ns != to } else emptyList()
             if (away.isNotEmpty()) core { Core.movePhotos(JSONArray(away.map { it.ref() }).toString(), to!!) }.let { if (it.isNotEmpty()) errs += it }
             if (errs.isEmpty()) {

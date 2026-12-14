@@ -19,14 +19,6 @@ object Core {
     external fun keepQueryCache(path: String)
     /** The libraries this app may use: `[{name, writable}]`, or `{"error"}`. */
     external fun libraries(): String
-    /** Every picture in `libraries` (a JSON array), newest first, or `{"error"}`. */
-    external fun photos(libraries: String): String
-    /** Keeps the photos of [libraries] as a list of this load's own: `{"id", "count"}` or `{"error"}` (ADR-0040). */
-    external fun photosBegin(libraries: String): String
-    /** Photos [offset] until [offset] + [limit] of list [id], as a JSON array, or `{"error"}`. */
-    external fun photosPage(id: Long, offset: Int, limit: Int): String
-    /** Lets list [id] go. */
-    external fun photosEnd(id: Long)
     /** Opens a row view (ADR-0041): [spec] `{"timeline":true}`, `{"album":["A","a"]}`, `{"person":"id"}` or `{"library":true}`; `{view, version, total, start, rows}` or `{"error"}`. */
     external fun viewOpen(libraries: String, spec: String, pos: Long, len: Long): String
     /** Rows [pos] until [pos] + [len] of [view], as `viewOpen` answers. */
@@ -66,10 +58,6 @@ object Core {
     external fun deletePhotos(photos: String): String
     /** Moves every photo of album `name` in `libraries` into library `to`. */
     external fun moveAlbum(libraries: String, name: String, to: String): String
-    /** `{library: change count}`: reload when they differ. */
-    external fun changeCounts(libraries: String): String
-    /** Waits (at most `timeoutMs`) until a library in `known` (`{library: count}`) changes: `{changed, known}`. */
-    external fun waitChange(known: String, timeoutMs: Long): String
     /** Where the core writes its own panics (a folder, and the header each report starts with). */
     external fun crashDir(dir: String, header: String)
     /** A crash or trouble report to vØrk storage (`kind`, from `source`): true once it took it. */

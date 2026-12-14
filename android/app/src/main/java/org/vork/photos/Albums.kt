@@ -94,17 +94,19 @@ fun NewAlbum(gallery: Gallery, onDismiss: () -> Unit, made: (Album) -> Unit) {
  * (their content by reference; they leave the library they were in).
  */
 @Composable
-fun AlbumLibrary(gallery: Gallery, album: Album, onDismiss: () -> Unit, chose: (String) -> Unit) {
+fun AlbumLibrary(gallery: Gallery, album: Album, libraries: Set<String>, onDismiss: () -> Unit, chose: (String) -> Unit) {
     val writable = gallery.libraries.filter { it.writable }
-    var to by remember { mutableStateOf(album.library) }
+    // The library it's in, if all its photos are in one.
+    val library = libraries.singleOrNull()
+    var to by remember(library) { mutableStateOf(library) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Library of ${album.name}") },
         text = {
             Column {
                 Text(
-                    if (album.library != null) "Its ${album.count} photo(s) are in ${album.library}. Choosing another library moves them all there, out of ${album.library}."
-                    else "Its photos are in ${album.libraries.sorted().joinToString(", ")}. All of them move into the library chosen.",
+                    if (library != null) "Its ${album.count} photo(s) are in $library. Choosing another library moves them all there, out of $library."
+                    else "Its photos are in ${libraries.sorted().joinToString(", ")}. All of them move into the library chosen.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 if (writable.isEmpty()) Text("Photos may add to none of its libraries.", style = MaterialTheme.typography.bodySmall)
@@ -118,7 +120,7 @@ fun AlbumLibrary(gallery: Gallery, album: Album, onDismiss: () -> Unit, chose: (
                 }
             }
         },
-        confirmButton = { Button(enabled = to != null && (to != album.library), onClick = { chose(to!!) }) { Text("Move") } },
+        confirmButton = { Button(enabled = to != null && (to != library), onClick = { chose(to!!) }) { Text("Move") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }

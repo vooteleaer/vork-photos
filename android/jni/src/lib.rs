@@ -132,55 +132,6 @@ pub extern "system" fn Java_org_vork_photos_Core_libraries<'l>(mut env: JNIEnv<'
     out(&mut env, r.to_string())
 }
 
-/// Every picture in `libraries` (a JSON array), newest first, or `{"error"}`.
-#[no_mangle]
-pub extern "system" fn Java_org_vork_photos_Core_photos<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>) -> jstring {
-    let libraries = list(&mut env, &libraries);
-    let r = with(|l| match l.photos(&libraries) {
-        Ok(p) => Value::Array(p.iter().map(photo_json).collect()),
-        Err(e) => json!({ "error": e }),
-    });
-    out(&mut env, r.to_string())
-}
-
-/// The photos of `libraries` kept as a list of this load's own, which
-/// [`Java_org_vork_photos_Core_photosPage`] hands out in pages until
-/// `photosEnd` (ADR-0040): `{"id": ID, "count": N}`, or `{"error": …}`.
-#[no_mangle]
-pub extern "system" fn Java_org_vork_photos_Core_photosBegin<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>) -> jstring {
-    let libraries = list(&mut env, &libraries);
-    let r = with(|l| match l.photos(&libraries) {
-        Ok(p) => {
-            let (id, count) = PHOTO_PAGES.lock().unwrap().begin(p.iter().map(photo_json).collect());
-            json!({ "id": id, "count": count })
-        }
-        Err(e) => json!({ "error": e }),
-    });
-    out(&mut env, r.to_string())
-}
-
-/// Photos `offset .. offset + limit` of list `id` (`photosBegin`'s), as a
-/// JSON array; `{"error": …}` if it ended.
-#[no_mangle]
-pub extern "system" fn Java_org_vork_photos_Core_photosPage<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, id: jlong, offset: jint, limit: jint) -> jstring {
-    let page = PHOTO_PAGES.lock().unwrap().page(id as u64, offset.max(0) as usize, limit.max(0) as usize);
-    let r = match page {
-        Some(p) => Value::Array(p),
-        None => json!({ "error": "the photo list ended" }),
-    };
-    out(&mut env, r.to_string())
-}
-
-/// Lets list `id` go (its pages were taken).
-#[no_mangle]
-pub extern "system" fn Java_org_vork_photos_Core_photosEnd<'l>(_: JNIEnv<'l>, _: JClass<'l>, id: jlong) {
-    PHOTO_PAGES.lock().unwrap().end(id as u64);
-}
-
-/// The photo lists pages are taken from, one per load.
-static PHOTO_PAGES: std::sync::Mutex<vork_photos_core::pages::Snapshots<Value>> =
-    std::sync::Mutex::new(vork_photos_core::pages::Snapshots::new());
-
 fn page_json(p: &Page) -> Value {
     json!({ "view": p.view, "version": p.version, "total": p.total, "start": p.start, "rows": p.rows.iter().map(photo_json).collect::<Vec<_>>() })
 }
@@ -523,24 +474,6 @@ pub extern "system" fn Java_org_vork_photos_Core_moveAlbum<'l>(mut env: JNIEnv<'
     let (libraries, name, to) = (list(&mut env, &libraries), arg(&mut env, &name), arg(&mut env, &to));
     let r = with(|l| l.move_album(&libraries, &name, &to));
     out(&mut env, r.err().unwrap_or_default())
-}
-
-/// Each library's change count (`libraries` a JSON array): `{name: count}`.
-#[no_mangle]
-pub extern "system" fn Java_org_vork_photos_Core_changeCounts<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, libraries: JString<'l>) -> jstring {
-    let libraries = list(&mut env, &libraries);
-    let r = with(|l| json!(l.change_counts(&libraries)));
-    out(&mut env, r.to_string())
-}
-
-/// Waits until a library in `known` (`{name: count}`) changes, for at most
-/// `timeout_ms`: `{"changed", "known"}`, the counts brought up to date. On
-/// this thread's own core, so the other calls aren't held up meanwhile.
-#[no_mangle]
-pub extern "system" fn Java_org_vork_photos_Core_waitChange<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, known: JString<'l>, timeout_ms: jlong) -> jstring {
-    let mut known: HashMap<String, u64> = serde_json::from_value(value(&mut env, &known)).unwrap_or_default();
-    let changed = with(|l| l.wait_change(&mut known, std::time::Duration::from_millis(timeout_ms.max(0) as u64)));
-    out(&mut env, json!({ "changed": changed, "known": known }).to_string())
 }
 
 /// Where the core's own panics are written (vØrk storage ADR-0036): `dir`, each
